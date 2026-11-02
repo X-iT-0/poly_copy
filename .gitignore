@@ -1,4 +1,31 @@
+# Secrets - .env holds the wallet private key and API tokens.
+# .env.example (template) and .env.dry (DRY_RUN overlay) are safe and tracked.
 .env
+.env.*
+!.env.example
+!.env.dry
+
+# Dependencies
 node_modules/
-logs/
+
+# Build output
 dist/
+*.tsbuildinfo
+
+# Runtime data: bot/trade/result/skipped logs, state.json, seen.json
+logs/
+*.log
+state.json
+seen.json
+
+# npm / pm2
+npm-debug.log*
+.pm2/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
