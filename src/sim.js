@@ -95,7 +95,7 @@ export class SimEngine {
         this._reservedCash = new Map(); // walletId -> USD held for in-flight buys
         this._listeners = new Set();
         this._onAddressesChanged = null;
-        this.bootstrapped = false;
+        this.seededTargets = new Set(); // .env targets that already got a wallet once
         this._load();
     }
 
@@ -144,7 +144,12 @@ export class SimEngine {
                 this.wallets.set(w.id, w);
             }
             this.targetShares = raw.targetShares || {};
-            this.bootstrapped = !!raw.bootstrapped;
+            // Older sim.json only had a "bootstrapped" flag: treat the wallets
+            // it holds as the targets already seeded.
+            const seeded = Array.isArray(raw.seededTargets)
+                ? raw.seededTargets
+                : raw.bootstrapped ? [...this.wallets.values()].map((w) => w.settings.address) : [];
+            this.seededTargets = new Set(seeded.map((a) => String(a).toLowerCase()));
             if (this.wallets.size) this.log.info(`Restored ${this.wallets.size} simulated copy wallet(s) from sim.json`);
         } catch (e) {
             this.log.warn(`Could not read sim.json (${e.message}), starting with no copy wallets`);
@@ -155,7 +160,7 @@ export class SimEngine {
         this.store.schedule({
             wallets: [...this.wallets.values()],
             targetShares: this.targetShares,
-            bootstrapped: this.bootstrapped,
+            seededTargets: [...this.seededTargets],
         });
     }
 
@@ -167,19 +172,26 @@ export class SimEngine {
     // ---------- wallet management ----------
 
     /**
-     * First run only: one paused copy wallet per .env target, so the dashboard
-     * is not empty. Deleted wallets stay deleted across restarts.
+     * One paused copy wallet for each .env target that has never had one, so
+     * targets added to .env later show up too. Each target is seeded once:
+     * a wallet deleted in the dashboard stays deleted across restarts.
      */
     bootstrap(addresses) {
-        if (this.bootstrapped) return;
-        this.bootstrapped = true;
+        const have = this.addresses();
+        let added = 0;
         addresses.forEach((address, i) => {
+            const a = String(address).toLowerCase();
+            if (this.seededTargets.has(a)) return;
+            this.seededTargets.add(a);
+            if (have.has(a)) return;
             try {
-                this.createWallet({ name: `Copy wallet ${i + 1}`, address });
+                this.createWallet({ name: `Copy wallet ${i + 1}`, address: a });
+                added++;
             } catch (e) {
                 this.log.warn(`Sim: could not create wallet for ${address} (${e.message})`);
             }
         });
+        if (added) this.log.info(`Sim: added ${added} paused copy wallet(s) for new .env target(s)`);
         this._save();
     }
 
