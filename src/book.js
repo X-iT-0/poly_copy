@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fmt } from "./logger.js";
 import { DebouncedJsonStore } from "./persist.js";
 
@@ -231,6 +232,14 @@ export class Book {
 
     recordBuy(t, shares, usd, priceAvg) {
         const p = this.positions[t.asset] || { slug: t.slug, outcome: t.outcome, title: t.title, shares: 0, costUsd: 0 };
+        // `lot` identifies this position's lifetime; `keep` is the fraction of
+        // every share bought so far that sells have not taken (average cost
+        // sells the same fraction of each buy). adjustBuy uses both to split a
+        // late fill correction between what is still held and what was sold.
+        if (!p.lot) p.lot = randomUUID().slice(0, 8);
+        if (!(p.keep > 0)) p.keep = 1;
+        const lot = p.lot;
+        const keepAtBuy = p.keep;
         p.shares += shares;
         p.costUsd += usd;
         p.slug = t.slug || p.slug;
@@ -247,32 +256,127 @@ export class Book {
             shares,
             usd,
             priceAvg,
-            pos: { slug: p.slug, outcome: p.outcome, title: p.title, eventSlug: p.eventSlug, shares: p.shares, costUsd: p.costUsd },
+            lot,
+            keepAtBuy,
+            pos: {
+                slug: p.slug, outcome: p.outcome, title: p.title, eventSlug: p.eventSlug,
+                conditionId: p.conditionId, shares: p.shares, costUsd: p.costUsd,
+            },
         };
     }
 
-    /**
-     * Replace a preliminary buy with the confirmed fill. No-op if the
-     * position was already sold or the shares are gone.
-     */
-    adjustBuy(asset, wallet, prevShares, prevUsd, nextShares, nextUsd) {
+    _posView(asset, meta) {
         const p = this.positions[asset];
-        if (!p || p.shares <= EPS) return null;
+        return {
+            slug: meta.slug, outcome: meta.outcome, title: meta.title, eventSlug: meta.eventSlug,
+            shares: p?.shares || 0,
+            costUsd: p?.costUsd || 0,
+        };
+    }
+
+    _forget(asset) {
+        delete this.positions[asset];
+        this._clearAsset(this.targetCopiedUsd, asset);
+        this._clearAsset(this.copiedShares, asset);
+    }
+
+    /** Re-open (or top up) a position for shares we really hold but the book had already closed out. */
+    _restoreShares(asset, meta, shares, costUsd, wallet) {
+        const p = this.positions[asset] || {
+            slug: meta.slug, outcome: meta.outcome, title: meta.title, eventSlug: meta.eventSlug,
+            conditionId: meta.conditionId, shares: 0, costUsd: 0, lot: randomUUID().slice(0, 8), keep: 1,
+        };
+        p.shares += shares;
+        p.costUsd += costUsd;
+        this.positions[asset] = p;
+        if (wallet) this._addNested(this.copiedShares, wallet, asset, shares);
+    }
+
+    /** Remove shares (and their basis at the open average) that we never really held. */
+    _dropShares(asset, shares, wallet) {
+        const p = this.positions[asset];
+        if (!p || !(p.shares > EPS)) return;
+        const take = Math.min(shares, p.shares);
+        p.costUsd = Math.max(0, p.costUsd - (p.costUsd / p.shares) * take);
+        p.shares -= take;
+        if (wallet) this._addNested(this.copiedShares, wallet, asset, -take);
+        if (p.shares <= EPS) this._forget(asset);
+    }
+
+    _correction(meta, delta, why) {
+        if (Math.abs(delta) < 0.005) return;
+        const line = `${meta.slug} : ${meta.outcome} : PnL correction ${fmt.pnl(delta)} (${why})`;
+        this.log.trade(line);
+        this.log.result(`${line} | Total : ${fmt.pnl(this.realizedPnl)}`);
+    }
+
+    /**
+     * Replace a preliminary buy with the exchange-confirmed fill.
+     *
+     * Sells may already have taken part of this buy at the preliminary cost.
+     * Under average cost they took the fraction 1 - keepNow/keepAtBuy of it,
+     * so that part of the cost difference belongs in realized PnL and only the
+     * rest moves the open position's basis. The share difference is shares we
+     * really hold (or do not), so it always lands on the position.
+     *
+     * Returns the updated position view, or null when nothing changed.
+     */
+    adjustBuy(asset, wallet, rec, nextShares, nextUsd) {
         const ns = Math.max(0, Number(nextShares) || 0);
         const nu = Math.max(0, Number(nextUsd) || 0);
-        p.shares = Math.max(0, p.shares - prevShares + ns);
-        p.costUsd = Math.max(0, p.costUsd - prevUsd + nu);
+        const dShares = ns - rec.shares;
+        const dUsd = nu - rec.usd;
+        if (Math.abs(dShares) <= EPS && Math.abs(dUsd) <= EPS) return null;
         const w = String(wallet || "").toLowerCase();
-        if (w) this._addNested(this.copiedShares, w, asset, ns - prevShares);
-        if (p.shares <= EPS) {
-            delete this.positions[asset];
-            this._clearAsset(this.targetCopiedUsd, asset);
-            this._clearAsset(this.copiedShares, asset);
-            this._save();
-            return { slug: p.slug, outcome: p.outcome, title: p.title, eventSlug: p.eventSlug, shares: 0, costUsd: 0 };
+        const p = this.positions[asset];
+        const sameLot = !!p && p.lot === rec.lot;
+        const held = sameLot ? Math.min(1, Math.max(0, p.keep / rec.keepAtBuy)) : 0;
+
+        if (sameLot) p.costUsd = Math.max(0, p.costUsd + dUsd * held);
+        const soldPart = dUsd * (1 - held);
+        this.realizedPnl -= soldPart;
+
+        if (dShares > EPS) {
+            if (sameLot) {
+                p.shares += dShares;
+                if (w) this._addNested(this.copiedShares, w, asset, dShares);
+            } else {
+                // Already closed out in the book, but these shares are real.
+                this._restoreShares(asset, rec.pos, dShares, 0, w);
+            }
+        } else if (dShares < -EPS && sameLot) {
+            p.shares = Math.max(0, p.shares + dShares);
+            if (w) this._addNested(this.copiedShares, w, asset, dShares);
+            if (p.shares <= EPS) this._forget(asset);
         }
         this._save();
-        return { slug: p.slug, outcome: p.outcome, title: p.title, eventSlug: p.eventSlug, shares: p.shares, costUsd: p.costUsd };
+        this._correction(rec.pos, -soldPart, "confirmed buy cost on shares already sold");
+        return this._posView(asset, rec.pos);
+    }
+
+    /**
+     * Replace a preliminary sell with the exchange-confirmed fill. The
+     * proceeds difference is realized PnL. A share difference means we really
+     * sold fewer (or more) shares than booked, so their basis moves back onto
+     * (or off) the position at the average cost the sell used.
+     *
+     * Returns the realized PnL change.
+     */
+    adjustSell(asset, wallet, rec, prevShares, prevUsd, nextShares, nextUsd) {
+        const ns = Math.max(0, Number(nextShares) || 0);
+        const nu = Math.max(0, Number(nextUsd) || 0);
+        const notSold = prevShares - ns; // > 0: we still hold these
+        const dUsd = nu - prevUsd;
+        if (Math.abs(notSold) <= EPS && Math.abs(dUsd) <= EPS) return 0;
+        const unitBasis = prevShares > EPS ? rec.basisUsd / prevShares : 0;
+        const w = String(wallet || "").toLowerCase();
+        const delta = dUsd + unitBasis * notSold;
+        this.realizedPnl += delta;
+        if (notSold > EPS) this._restoreShares(asset, rec.pos, notSold, unitBasis * notSold, w);
+        else if (notSold < -EPS) this._dropShares(asset, -notSold, w);
+        this._save();
+        this._correction(rec.pos, delta, "confirmed sell fill");
+        return delta;
     }
 
     recordSell(tokenId, sharesSold, proceedsUsd, priceAvg, t) {
@@ -289,6 +393,7 @@ export class Book {
         const basisUsd = openAvg * sharesSold;
         const pnl = proceedsUsd - basisUsd;
 
+        p.keep = (p.keep > 0 ? p.keep : 1) * (1 - sharesSold / p.shares);
         p.shares -= sharesSold;
         p.costUsd -= basisUsd;
         this.releaseReserved(tokenId, sharesSold);
@@ -321,10 +426,11 @@ export class Book {
 
         return {
             pnl,
+            shares: sharesSold,
             basisUsd,
             proceedsUsd,
             remaining,
-            pos: { slug: p.slug, outcome: p.outcome, title: p.title, eventSlug: p.eventSlug },
+            pos: { slug: p.slug, outcome: p.outcome, title: p.title, eventSlug: p.eventSlug, conditionId: p.conditionId },
         };
     }
 
@@ -342,21 +448,17 @@ export class Book {
     }
 
     /**
-     * Mark-to-market of open positions. Mid if both sides exist, else bid/ask,
-     * else cost basis.
+     * Mark-to-market of open positions at the best bid: what selling now would
+     * actually fetch. The mid overstated thin books (30c/70c marked at 50c).
+     * No bid seen yet falls back to cost basis.
      */
     markValue(priceFeed) {
         let v = 0;
         for (const [tokenId, p] of Object.entries(this.positions)) {
             if (!(p.shares > EPS)) continue;
             const b = priceFeed?.get?.(tokenId);
-            const bid = Number(b?.bestBid);
-            const ask = Number(b?.bestAsk);
-            let px = null;
-            if (Number.isFinite(bid) && Number.isFinite(ask)) px = (bid + ask) / 2;
-            else if (Number.isFinite(bid)) px = bid;
-            else if (Number.isFinite(ask)) px = ask;
-            v += px != null ? p.shares * px : (Number(p.costUsd) || 0);
+            const bid = b?.bestBid != null ? Number(b.bestBid) : NaN;
+            v += Number.isFinite(bid) ? p.shares * bid : (Number(p.costUsd) || 0);
         }
         return v;
     }

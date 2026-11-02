@@ -101,6 +101,30 @@ so small copies are taken rather than rested.
 
 Nothing needs to be added to `.env` - the defaults apply as-is.
 
+## Dashboard: simulated copy wallets
+
+While the bot runs, open **http://127.0.0.1:4600** (`UI_PORT`, `0` disables it).
+Each *copy wallet* paper-trades one target wallet with its own settings and books:
+
+- **Deposit** - starting capital. Raising it later deposits, lowering it withdraws.
+- **Copy delay** - how long after the target's fill is detected before the copy is sent.
+- **Sizing** - % of the target's trade or a fixed USD amount, clamped by min/max per trade
+  and a max per market, plus slippage limit, share-price band, sell mode and taker fee.
+- **Start / Pause / Reset / Delete**, all live - no restart needed. Wallets added here are
+  subscribed on the feed immediately.
+
+Fills are simulated against the **real CLOB order book at the moment the delayed copy
+fires**: asks (or bids) are walked level by level up to the slippage limit, so a thin or
+moved book gives a partial fill or no fill, exactly as a FAK would. Each round trip on a
+market is one *copy* row - opened by the first copied buy, reduced by copied sells, closed
+when the target exits or the market resolves - with target vs. our price, lag, and PnL.
+
+Paper wallets never place orders and are separate from the live bot: live copying still
+uses only the `.env` targets (`TARGET_1`...). On first start one paused wallet is created
+per `.env` target. State lives in `logs/sim.json`. The server binds to `127.0.0.1` only,
+since the process holds your private key; reach it remotely through an SSH tunnel
+(`ssh -L 4600:127.0.0.1:4600 server`), never by exposing the port.
+
 ## Settings (`.env`)
 
 | Variable | Meaning |

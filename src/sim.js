@@ -1,0 +1,687 @@
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { fmt } from "./logger.js";
+import { DebouncedJsonStore } from "./persist.js";
+import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
+
+const EPS = 1e-6;
+const MAX_CLOSED_COPIES = 2_000; // per wallet; open copies are never trimmed
+const MAX_EVENTS = 300;
+const ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+
+export const DEFAULT_SETTINGS = {
+    name: "",
+    address: "",
+    capital: 20000,         // USD deposited into this copy wallet
+    delayMs: 0,             // wait after the target fill is detected before copying
+    sizeMode: "percent",    // percent | fixed
+    copyPercent: 100,       // % of the target's USD size (100 = 1:1)
+    fixedUsd: 10,           // USD per copy when sizeMode = fixed
+    minTradeUsd: 1,         // CLOB minimum market order is $1
+    maxTradeUsd: 0,         // 0 = no cap
+    maxPositionUsd: 0,      // per token, 0 = no cap
+    maxSlippageCents: 2,
+    priceMin: 0,
+    priceMax: 1,
+    sellMode: "proportional", // proportional | full
+    feeBps: 0,              // taker fee on notional, charged on every fill
+};
+
+function num(v, def) {
+    if (v === undefined || v === null || v === "") return def;
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new Error(`not a number: ${v}`);
+    return n;
+}
+
+/** Validate a (partial) settings patch on top of `prev`. Throws on bad input. */
+export function normalizeSettings(input, prev = DEFAULT_SETTINGS) {
+    const s = { ...prev };
+    const i = input || {};
+    if (i.name !== undefined) s.name = String(i.name).trim().slice(0, 60);
+    if (i.address !== undefined) s.address = String(i.address).trim().toLowerCase();
+    for (const k of ["capital", "delayMs", "copyPercent", "fixedUsd", "minTradeUsd", "maxTradeUsd",
+        "maxPositionUsd", "maxSlippageCents", "priceMin", "priceMax", "feeBps"]) {
+        if (i[k] !== undefined) s[k] = num(i[k], prev[k]);
+    }
+    if (i.sizeMode !== undefined) s.sizeMode = String(i.sizeMode).toLowerCase();
+    if (i.sellMode !== undefined) s.sellMode = String(i.sellMode).toLowerCase();
+
+    if (!ADDRESS_RE.test(s.address)) throw new Error("address must be a 0x wallet address");
+    if (!(s.capital >= 0)) throw new Error("capital must be >= 0");
+    if (!(s.delayMs >= 0 && s.delayMs <= 600_000)) throw new Error("delay must be 0-600000 ms");
+    if (!["percent", "fixed"].includes(s.sizeMode)) throw new Error("size mode must be percent or fixed");
+    if (!["proportional", "full"].includes(s.sellMode)) throw new Error("sell mode must be proportional or full");
+    if (!(s.copyPercent > 0)) throw new Error("copy percent must be > 0");
+    if (!(s.fixedUsd >= 1)) throw new Error("fixed amount must be >= $1");
+    if (!(s.minTradeUsd >= 1)) throw new Error("min trade must be >= $1 (CLOB minimum)");
+    if (!(s.maxTradeUsd === 0 || s.maxTradeUsd >= s.minTradeUsd)) throw new Error("max trade must be 0 (no cap) or >= min trade");
+    if (!(s.maxPositionUsd >= 0)) throw new Error("max position must be >= 0");
+    if (!(s.maxSlippageCents >= 0 && s.maxSlippageCents <= 99)) throw new Error("slippage must be 0-99 cents");
+    if (!(s.priceMin >= 0 && s.priceMax <= 1 && s.priceMin < s.priceMax)) throw new Error("price band must satisfy 0 <= min < max <= 1");
+    if (!(s.feeBps >= 0 && s.feeBps <= 1000)) throw new Error("fee must be 0-1000 bps");
+    if (!s.name) s.name = `${s.address.slice(0, 6)}…${s.address.slice(-4)}`;
+    return s;
+}
+
+function sleep(ms) {
+    return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+}
+
+/**
+ * Paper-trading copy wallets, one per (target, settings) pair.
+ *
+ * Every wallet keeps its own cash, positions and round-trip history, so two
+ * wallets following the same target with different delays or sizing can be
+ * compared side by side. Fills walk the live CLOB book at the moment the
+ * delayed copy would have been sent, so partial fills, slippage and missed
+ * trades show up the way they would for real.
+ *
+ * A "copy" is one round trip on one token: opened by the first copied buy,
+ * added to by later buys, reduced by copied sells and closed when the shares
+ * are gone (sold out or the market resolves).
+ */
+export class SimEngine {
+    constructor(cfg, logger, dir = "logs") {
+        this.cfg = cfg;
+        this.log = logger;
+        this.store = new DebouncedJsonStore(path.join(dir, "sim.json"), 300);
+        this.wallets = new Map();
+        this.targetShares = {};  // address -> asset -> shares the target holds
+        this._touchedAt = new Map(); // address|asset -> last time a live fill moved it
+        this.priceFeed = null;
+        this._lanes = new Map(); // walletId|asset -> promise chain
+        this._pending = new Map(); // walletId -> Map(key -> pending copy info)
+        this._reservedCash = new Map(); // walletId -> USD held for in-flight buys
+        this._listeners = new Set();
+        this._onAddressesChanged = null;
+        this.bootstrapped = false;
+        this._load();
+    }
+
+    // ---------- wiring ----------
+
+    setPriceFeed(feed) {
+        this.priceFeed = feed;
+        for (const w of this.wallets.values()) {
+            for (const asset of Object.keys(w.open)) feed.watch(asset);
+        }
+    }
+
+    /** fn(walletId|null) after any state change. */
+    onChange(fn) {
+        this._listeners.add(fn);
+        return () => this._listeners.delete(fn);
+    }
+
+    /** fn() when the set of followed addresses changes. */
+    onAddressesChanged(fn) {
+        this._onAddressesChanged = fn;
+    }
+
+    addresses() {
+        return new Set([...this.wallets.values()].map((w) => w.settings.address));
+    }
+
+    _changed(walletId = null) {
+        this._save();
+        for (const fn of this._listeners) {
+            try { fn(walletId); } catch { /* listener errors never break trading */ }
+        }
+    }
+
+    // ---------- persistence ----------
+
+    _load() {
+        const raw = this.store.load(null);
+        if (!raw) return;
+        try {
+            for (const w of raw.wallets || []) {
+                w.open = w.open || {};
+                w.copies = w.copies || [];
+                w.events = w.events || [];
+                w.settings = { ...DEFAULT_SETTINGS, ...w.settings };
+                this.wallets.set(w.id, w);
+            }
+            this.targetShares = raw.targetShares || {};
+            this.bootstrapped = !!raw.bootstrapped;
+            if (this.wallets.size) this.log.info(`Restored ${this.wallets.size} simulated copy wallet(s) from sim.json`);
+        } catch (e) {
+            this.log.warn(`Could not read sim.json (${e.message}), starting with no copy wallets`);
+        }
+    }
+
+    _save() {
+        this.store.schedule({
+            wallets: [...this.wallets.values()],
+            targetShares: this.targetShares,
+            bootstrapped: this.bootstrapped,
+        });
+    }
+
+    flush() {
+        this._save();
+        this.store.flushSync();
+    }
+
+    // ---------- wallet management ----------
+
+    /**
+     * First run only: one paused copy wallet per .env target, so the dashboard
+     * is not empty. Deleted wallets stay deleted across restarts.
+     */
+    bootstrap(addresses) {
+        if (this.bootstrapped) return;
+        this.bootstrapped = true;
+        addresses.forEach((address, i) => {
+            try {
+                this.createWallet({ name: `Copy wallet ${i + 1}`, address });
+            } catch (e) {
+                this.log.warn(`Sim: could not create wallet for ${address} (${e.message})`);
+            }
+        });
+        this._save();
+    }
+
+    _require(id) {
+        const w = this.wallets.get(id);
+        if (!w) throw new Error("wallet not found");
+        return w;
+    }
+
+    createWallet(input, { running = false } = {}) {
+        const settings = normalizeSettings(input);
+        const w = {
+            id: randomUUID().slice(0, 8),
+            settings,
+            running,
+            createdAt: Date.now(),
+            deposited: settings.capital,
+            cash: settings.capital,
+            realizedPnl: 0,
+            fees: 0,
+            open: {},   // asset -> copy id
+            copies: [],
+            events: [],
+        };
+        this.wallets.set(w.id, w);
+        this._event(w, "info", `Wallet created with $${fmt.usd(settings.capital)}`);
+        this._addressesMaybeChanged();
+        this.seedTarget(settings.address).catch(() => {});
+        this._changed(w.id);
+        return w;
+    }
+
+    updateWallet(id, patch) {
+        const w = this._require(id);
+        const next = normalizeSettings(patch, w.settings);
+        if (next.address !== w.settings.address && Object.keys(w.open).length) {
+            throw new Error("close or reset open copies before changing the target address");
+        }
+        // Capital is the deposited amount: raising it deposits, lowering it withdraws.
+        const delta = next.capital - w.deposited;
+        if (Math.abs(delta) > EPS) {
+            if (w.cash + delta < -EPS) throw new Error(`cannot withdraw $${fmt.usd(-delta)}, only $${fmt.usd(w.cash)} cash is free`);
+            w.cash += delta;
+            w.deposited = next.capital;
+            this._event(w, "info", `${delta > 0 ? "Deposited" : "Withdrew"} $${fmt.usd(Math.abs(delta))}`);
+        }
+        const addressChanged = next.address !== w.settings.address;
+        w.settings = next;
+        this._event(w, "info", "Settings updated");
+        if (addressChanged) {
+            this._addressesMaybeChanged();
+            this.seedTarget(next.address).catch(() => {});
+        }
+        this._changed(w.id);
+        return w;
+    }
+
+    setRunning(id, running) {
+        const w = this._require(id);
+        if (w.running === running) return w;
+        w.running = running;
+        this._event(w, "info", running ? "Copying started" : "Copying paused");
+        if (running) this.seedTarget(w.settings.address).catch(() => {});
+        this._changed(w.id);
+        return w;
+    }
+
+    resetWallet(id) {
+        const w = this._require(id);
+        if (this._pending.get(id)?.size) throw new Error("wait for in-flight copies to finish first");
+        w.cash = w.deposited;
+        w.realizedPnl = 0;
+        w.fees = 0;
+        w.open = {};
+        w.copies = [];
+        w.events = [];
+        this._event(w, "info", `Wallet reset to $${fmt.usd(w.deposited)}`);
+        this._changed(w.id);
+        return w;
+    }
+
+    deleteWallet(id) {
+        this._require(id);
+        this.wallets.delete(id);
+        this._pending.delete(id);
+        this._reservedCash.delete(id);
+        this._addressesMaybeChanged();
+        this._changed(null);
+    }
+
+    _addressesMaybeChanged() {
+        try { this._onAddressesChanged?.(); } catch (e) { this.log.warn(`feed refresh failed: ${e.message}`); }
+    }
+
+    /** Target's current holdings, so the first copied sell can be sized proportionally. */
+    async seedTarget(address) {
+        const startedAt = Date.now();
+        const url = `${this.cfg.dataApiHost}/positions?user=${address}&limit=500&sizeThreshold=0.1`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const rows = await res.json();
+        const map = {};
+        for (const r of rows) {
+            if (r.asset && Number(r.size) > 0) map[r.asset] = Number(r.size);
+        }
+        // The data-api lags the live feed: never let it overwrite a fill we
+        // already counted while this request was in flight.
+        const cur = this.targetShares[address] || {};
+        for (const asset of new Set([...Object.keys(cur), ...Object.keys(map)])) {
+            if ((this._touchedAt.get(`${address}|${asset}`) || 0) < startedAt) continue;
+            if (cur[asset] > EPS) map[asset] = cur[asset];
+            else delete map[asset];
+        }
+        this.targetShares[address] = map;
+        this._save();
+    }
+
+    async seedAll() {
+        await Promise.all([...this.addresses()].map((a) => this.seedTarget(a).catch((e) => {
+            this.log.warn(`Sim: could not seed ${a.slice(0, 10)}.. (${e.message})`);
+        })));
+    }
+
+    // ---------- trade flow ----------
+
+    /** Every target fill from the feeds lands here. */
+    onTargetTrade(t) {
+        const address = String(t.target || "").toLowerCase();
+        const held = this.targetShares[address]?.[t.asset] || 0;
+        const fraction = t.side === "SELL" ? (held > EPS ? Math.min(1, t.size / held) : 1) : 0;
+        if (!this.targetShares[address]) this.targetShares[address] = {};
+        this._touchedAt.set(`${address}|${t.asset}`, Date.now());
+        const next = t.side === "BUY" ? held + t.size : Math.max(0, held - t.size);
+        if (next > EPS) this.targetShares[address][t.asset] = next;
+        else delete this.targetShares[address][t.asset];
+
+        let touched = false;
+        for (const w of this.wallets.values()) {
+            if (w.settings.address !== address || !w.running) continue;
+            touched = true;
+            this._schedule(w, t, fraction);
+        }
+        if (touched) this._save();
+    }
+
+    _schedule(w, t, fraction) {
+        const s = w.settings;
+        const key = `${t.side}:${t.asset}:${t.txHash || t.timestamp}:${randomUUID().slice(0, 4)}`;
+        const detectedAt = t.detectedAt || Date.now();
+        const dueAt = detectedAt + s.delayMs;
+        const pend = this._pending.get(w.id) || new Map();
+        this._pending.set(w.id, pend);
+        pend.set(key, { side: t.side, slug: t.slug, outcome: t.outcome, dueAt, targetPrice: t.price });
+        this.priceFeed?.watch(t.asset);
+
+        this._lane(w.id, t.asset, async () => {
+            await sleep(dueAt - Date.now());
+            try {
+                if (!this.wallets.has(w.id)) return;
+                if (t.side === "BUY") await this._buy(w, t, detectedAt);
+                else await this._sell(w, t, fraction, detectedAt);
+            } finally {
+                pend.delete(key);
+                this._changed(w.id);
+            }
+        });
+        this._changed(w.id);
+    }
+
+    _lane(walletId, asset, fn) {
+        const key = `${walletId}|${asset}`;
+        const prev = this._lanes.get(key) || Promise.resolve();
+        const next = prev.then(fn).catch((e) => {
+            const w = this.wallets.get(walletId);
+            if (w) this._event(w, "error", e.message);
+            this.log.error(`Sim ${walletId} ${asset.slice(0, 10)}.. ${e.stack || e.message}`);
+        });
+        this._lanes.set(key, next);
+        next.finally(() => {
+            if (this._lanes.get(key) === next) this._lanes.delete(key);
+        });
+        return next;
+    }
+
+    _copyById(w, id) {
+        return w.copies.find((c) => c.id === id) || null;
+    }
+
+    _targetInfo(t) {
+        return {
+            price: t.price,
+            size: t.size,
+            usd: t.usdSize,
+            at: t.timestamp ? (t.timestamp > 1e12 ? t.timestamp : t.timestamp * 1000) : null,
+            source: t.source,
+            txHash: t.txHash || "",
+        };
+    }
+
+    async _buy(w, t, detectedAt) {
+        const s = w.settings;
+        if (t.price < s.priceMin || t.price > s.priceMax) {
+            return this._skip(w, t, `price ${fmt.cents(t.price)}c outside ${fmt.cents(s.priceMin)}-${fmt.cents(s.priceMax)}c`);
+        }
+        let usd = s.sizeMode === "fixed" ? s.fixedUsd : t.usdSize * (s.copyPercent / 100);
+        usd = Math.max(s.minTradeUsd, usd);
+        if (s.maxTradeUsd > 0) usd = Math.min(s.maxTradeUsd, usd);
+
+        const openCopy = w.open[t.asset] ? this._copyById(w, w.open[t.asset]) : null;
+        if (s.maxPositionUsd > 0) {
+            const room = s.maxPositionUsd - (openCopy?.costUsd || 0);
+            if (room < s.minTradeUsd - EPS) {
+                return this._skip(w, t, `position $${fmt.usd(openCopy?.costUsd || 0)} at max $${fmt.usd(s.maxPositionUsd)}`);
+            }
+            usd = Math.min(usd, room);
+        }
+        const fee = s.feeBps / 10_000;
+        const free = w.cash - (this._reservedCash.get(w.id) || 0);
+        if (usd * (1 + fee) > free + EPS) {
+            const afford = free / (1 + fee);
+            if (afford < s.minTradeUsd - EPS) {
+                return this._skip(w, t, `not enough cash ($${fmt.usd(Math.max(0, free))} free)`);
+            }
+            usd = afford;
+        }
+
+        const worst = Math.min(0.999, s.priceMax, t.price + s.maxSlippageCents / 100);
+        this._reservedCash.set(w.id, (this._reservedCash.get(w.id) || 0) + usd * (1 + fee));
+        let book;
+        let fill;
+        try {
+            book = await fetchBook(this.cfg.clobHost, t.asset);
+            fill = walkBuy(book, usd, worst);
+        } finally {
+            this._reservedCash.set(w.id, Math.max(0, (this._reservedCash.get(w.id) || 0) - usd * (1 + fee)));
+        }
+        if (!(fill.shares > EPS)) {
+            const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty";
+            return this._skip(w, t, `no fill: best ask ${best} > limit ${fmt.cents(worst)}c`);
+        }
+
+        const feeUsd = fill.usd * fee;
+        w.cash -= fill.usd + feeUsd;
+        w.fees += feeUsd;
+
+        let c = openCopy;
+        if (!c) {
+            c = {
+                id: randomUUID().slice(0, 8),
+                asset: t.asset,
+                conditionId: t.conditionId || "",
+                slug: t.slug,
+                eventSlug: t.eventSlug || "",
+                title: t.title || "",
+                outcome: t.outcome,
+                status: "open",
+                openedAt: book.fetchedAt,
+                closedAt: null,
+                closeReason: null,
+                shares: 0,
+                costUsd: 0,
+                boughtShares: 0,
+                boughtUsd: 0,
+                soldShares: 0,
+                soldUsd: 0,
+                realizedPnl: 0,
+                fees: 0,
+                legs: [],
+            };
+            w.copies.push(c);
+            w.open[t.asset] = c.id;
+        }
+        c.conditionId = c.conditionId || t.conditionId || "";
+        c.shares += fill.shares;
+        c.costUsd += fill.usd + feeUsd;
+        c.boughtShares += fill.shares;
+        c.boughtUsd += fill.usd;
+        c.fees += feeUsd;
+        c.legs.push(this._leg("BUY", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, usd));
+
+        const partial = fill.partial ? ` (partial, wanted $${fmt.usd(usd)})` : "";
+        this._event(w, "buy",
+            `BUY ${fmt.shares(fill.shares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial} ` +
+            `| target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${c.slug}`, c.id);
+    }
+
+    async _sell(w, t, fraction, detectedAt) {
+        const s = w.settings;
+        const c = w.open[t.asset] ? this._copyById(w, w.open[t.asset]) : null;
+        if (!c || c.shares <= EPS) return this._skip(w, t, "no open copy to sell");
+
+        const want = s.sellMode === "full" ? c.shares : c.shares * fraction;
+        if (!(want > EPS)) return this._skip(w, t, "sell sized to 0 shares");
+        const worst = Math.max(0.001, t.price - s.maxSlippageCents / 100);
+        const book = await fetchBook(this.cfg.clobHost, t.asset);
+        const fill = walkSell(book, want, worst);
+        if (!(fill.shares > EPS)) {
+            const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty";
+            return this._skip(w, t, `no fill: best bid ${best} < limit ${fmt.cents(worst)}c`, c.id);
+        }
+        const feeUsd = fill.usd * (s.feeBps / 10_000);
+        const pnl = this._reduce(w, c, fill.shares, fill.usd - feeUsd, feeUsd);
+        c.legs.push(this._leg("SELL", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, want));
+        if (c.shares <= EPS) this._close(w, c, "target sold", book.fetchedAt);
+
+        const partial = fill.partial ? ` (partial, wanted ${fmt.shares(want)})` : "";
+        this._event(w, "sell",
+            `SELL ${fmt.shares(fill.shares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial} ` +
+            `PnL ${fmt.pnl(pnl)} | target ${fmt.cents(t.price)}c (${(fraction * 100).toFixed(0)}% of its position) | ${c.slug}`, c.id);
+    }
+
+    /** Book a reduction of `shares` at net `proceeds`; returns realized PnL. */
+    _reduce(w, c, shares, proceeds, feeUsd) {
+        const sold = Math.min(shares, c.shares);
+        const basis = c.shares > EPS ? c.costUsd * (sold / c.shares) : 0;
+        const pnl = proceeds - basis;
+        c.shares -= sold;
+        c.costUsd = Math.max(0, c.costUsd - basis);
+        c.soldShares += sold;
+        c.soldUsd += proceeds;
+        c.realizedPnl += pnl;
+        c.fees += feeUsd;
+        w.cash += proceeds;
+        w.fees += feeUsd;
+        w.realizedPnl += pnl;
+        return pnl;
+    }
+
+    _close(w, c, reason, at = Date.now()) {
+        c.status = "closed";
+        c.closeReason = reason;
+        c.closedAt = at;
+        c.shares = 0;
+        c.costUsd = 0;
+        if (w.open[c.asset] === c.id) delete w.open[c.asset];
+        this._trim(w);
+    }
+
+    _trim(w) {
+        const closed = w.copies.filter((c) => c.status === "closed");
+        if (closed.length <= MAX_CLOSED_COPIES) return;
+        const drop = new Set(closed.slice(0, closed.length - MAX_CLOSED_COPIES).map((c) => c.id));
+        w.copies = w.copies.filter((c) => !drop.has(c.id));
+    }
+
+    _leg(side, t, fill, feeUsd, detectedAt, filledAt, limit, wanted) {
+        return {
+            side,
+            at: filledAt,
+            target: this._targetInfo(t),
+            detectedAt,
+            lagMs: filledAt - (t.rxAt || detectedAt),
+            limit,
+            wanted,
+            shares: fill.shares,
+            usd: fill.usd,
+            priceAvg: fill.priceAvg,
+            levels: fill.levels,
+            partial: !!fill.partial,
+            fee: feeUsd,
+        };
+    }
+
+    _skip(w, t, reason, copyId = null) {
+        this._event(w, "skip",
+            `${t.side} skipped: ${reason} | target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${t.slug} : ${t.outcome}`, copyId);
+    }
+
+    _event(w, kind, msg, copyId = null) {
+        w.events.push({ at: Date.now(), kind, msg, copyId });
+        if (w.events.length > MAX_EVENTS) w.events.splice(0, w.events.length - MAX_EVENTS);
+    }
+
+    // ---------- resolution ----------
+
+    hasAsset(tokenId) {
+        for (const w of this.wallets.values()) if (w.open[tokenId]) return true;
+        return false;
+    }
+
+    /** Market resolved: winning token pays $1/share, losing token $0. */
+    onResolved(tokenId, price) {
+        for (const w of this.wallets.values()) {
+            if (!w.open[tokenId]) continue;
+            this._lane(w.id, tokenId, async () => {
+                const c = w.open[tokenId] ? this._copyById(w, w.open[tokenId]) : null;
+                if (!c || c.shares <= EPS) return;
+                const shares = c.shares;
+                const pnl = this._reduce(w, c, shares, shares * price, 0);
+                const at = Date.now();
+                c.legs.push({
+                    side: "RESOLVE", at, target: null, detectedAt: at, lagMs: 0, limit: price,
+                    wanted: shares, shares, usd: shares * price, priceAvg: price, levels: 0, partial: false, fee: 0,
+                });
+                this._close(w, c, price >= 0.5 ? "resolved: won" : "resolved: lost", at);
+                this._event(w, "resolve",
+                    `RESOLVED ${c.outcome} ${price >= 0.5 ? "WON" : "LOST"} ${fmt.shares(shares)} sh -> $${fmt.usd(shares * price)} ` +
+                    `PnL ${fmt.pnl(pnl)} | ${c.slug}`, c.id);
+                this._changed(w.id);
+            });
+        }
+    }
+
+    /** REST fallback for resolutions the market socket missed. */
+    async checkResolutions() {
+        const byCondition = new Map();
+        for (const w of this.wallets.values()) {
+            for (const id of Object.values(w.open)) {
+                const c = this._copyById(w, id);
+                if (c?.conditionId) byCondition.set(c.conditionId, true);
+            }
+        }
+        for (const conditionId of byCondition.keys()) {
+            try {
+                const res = await fetch(`${this.cfg.clobHost}/markets/${conditionId}`, { signal: AbortSignal.timeout(5_000) });
+                if (!res.ok) continue;
+                const m = await res.json();
+                if (!m?.closed || !Array.isArray(m.tokens) || !m.tokens.some((tk) => tk.winner)) continue;
+                for (const tk of m.tokens) {
+                    if (this.hasAsset(String(tk.token_id))) this.onResolved(String(tk.token_id), tk.winner ? 1 : 0);
+                }
+            } catch { /* retry next cycle */ }
+        }
+    }
+
+    // ---------- views for the UI ----------
+
+    /**
+     * Open positions are valued at the best bid: what selling now would fetch.
+     * A mid would mark a 30c/70c book at 50c. No bid seen yet = cost basis.
+     */
+    _mark(asset) {
+        const b = this.priceFeed?.get?.(asset);
+        const bid = b?.bestBid != null ? Number(b.bestBid) : NaN;
+        const ask = b?.bestAsk != null ? Number(b.bestAsk) : NaN;
+        return {
+            bid: Number.isFinite(bid) ? bid : null,
+            ask: Number.isFinite(ask) ? ask : null,
+        };
+    }
+
+    _openView(w) {
+        const out = [];
+        for (const id of Object.values(w.open)) {
+            const c = this._copyById(w, id);
+            if (!c) continue;
+            const m = this._mark(c.asset);
+            const value = m.bid != null ? c.shares * m.bid : c.costUsd;
+            out.push({
+                copyId: c.id, asset: c.asset, slug: c.slug, title: c.title, outcome: c.outcome,
+                shares: c.shares, costUsd: c.costUsd, avgPrice: c.shares > EPS ? c.costUsd / c.shares : 0,
+                mark: m.bid, bid: m.bid, ask: m.ask, value, unrealized: value - c.costUsd, openedAt: c.openedAt,
+            });
+        }
+        return out;
+    }
+
+    summary(w) {
+        const open = this._openView(w);
+        const positionsValue = open.reduce((a, p) => a + p.value, 0);
+        const unrealized = open.reduce((a, p) => a + p.unrealized, 0);
+        const closed = w.copies.filter((c) => c.status === "closed");
+        const wins = closed.filter((c) => c.realizedPnl > EPS).length;
+        const losses = closed.filter((c) => c.realizedPnl < -EPS).length;
+        const equity = w.cash + positionsValue;
+        const pending = [...(this._pending.get(w.id)?.values() || [])];
+        return {
+            id: w.id,
+            settings: w.settings,
+            running: w.running,
+            createdAt: w.createdAt,
+            deposited: w.deposited,
+            cash: w.cash,
+            positionsValue,
+            equity,
+            pnl: equity - w.deposited,
+            pnlPct: w.deposited > 0 ? ((equity - w.deposited) / w.deposited) * 100 : 0,
+            realizedPnl: w.realizedPnl,
+            unrealized,
+            fees: w.fees,
+            openCount: open.length,
+            closedCount: closed.length,
+            wins,
+            losses,
+            winRate: closed.length ? (wins / closed.length) * 100 : null,
+            pending: pending.sort((a, b) => a.dueAt - b.dueAt),
+            lastEvent: w.events[w.events.length - 1] || null,
+        };
+    }
+
+    detail(id, { copies = 150, events = 150 } = {}) {
+        const w = this.wallets.get(id);
+        if (!w) return null;
+        return {
+            ...this.summary(w),
+            open: this._openView(w),
+            copies: w.copies.slice(-copies).reverse(),
+            events: w.events.slice(-events).reverse(),
+        };
+    }
+
+    summaries() {
+        return [...this.wallets.values()].map((w) => this.summary(w));
+    }
+}

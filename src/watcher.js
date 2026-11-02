@@ -28,13 +28,20 @@ export class TargetWatcher {
         // arrive EIP-55 checksummed, so match both forms case-exactly and skip
         // JSON.parse entirely for traffic that never mentions a target.
         this._needles = [];
-        for (const addr of this.cfg.targetAddresses) {
-            this._needles.push(addr);
+        this.refreshWallets();
+    }
+
+    /** Rebuild the cheap-reject needles after the watched wallets change. */
+    refreshWallets() {
+        const needles = [];
+        for (const addr of this.cfg.watchAddresses) {
+            needles.push(addr);
             try {
                 const checksummed = getAddress(addr);
-                if (checksummed !== addr) this._needles.push(checksummed);
+                if (checksummed !== addr) needles.push(checksummed);
             } catch { /* not a valid address; the wallet check below still guards us */ }
         }
+        this._needles = needles;
     }
 
     start() {
@@ -135,7 +142,7 @@ export class TargetWatcher {
     async _poll() {
         // When the socket is healthy the poll is only a safety net — skip most ticks.
         if (this.wsHealthy && Math.random() > 0.35) return;
-        await Promise.all(this.cfg.targetAddresses.map((addr) => this._pollUser(addr)));
+        await Promise.all(this.cfg.watchAddresses.map((addr) => this._pollUser(addr)));
     }
 
     async _pollUser(addr) {
@@ -152,7 +159,7 @@ export class TargetWatcher {
 
     _handle(p, source) {
         const wallet = (p.proxyWallet || p.user || "").toLowerCase();
-        if (!this.cfg.targetSet.has(wallet)) return;
+        if (!this.cfg.watchSet.has(wallet)) return;
         if (!p.asset || !p.side || !p.price || !p.size) return;
 
         const side = String(p.side).toUpperCase();

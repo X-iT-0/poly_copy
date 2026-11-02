@@ -100,10 +100,8 @@ function loadTargets(defaultSizing) {
         }
     }
 
-    if (byIndex.size === 0) {
-        throw new Error("Missing TARGET_1 (or POLYMARKET_TARGET_ADDRESS)");
-    }
-
+    // No .env targets is fine: copy wallets can be added from the dashboard,
+    // which only paper-trades. Live copying needs at least TARGET_1.
     return [...byIndex.entries()]
         .sort((a, b) => a[0] - b[0])
         .map(([i, address]) => {
@@ -142,7 +140,14 @@ export function loadConfig() {
     const targets = loadTargets(defaultSizing);
     const targetAddresses = targets.map((t) => t.address);
     const targetByAddress = new Map(targets.map((t) => [t.address, t]));
-    const first = targets[0];
+    const first = targets[0] || {
+        index: 0,
+        address: "",
+        minSharePrice: 0,
+        maxSharePrice: 1,
+        ...defaultSizing,
+        describe: () => describeSizing(defaultSizing),
+    };
 
     const cfg = {
         privateKey: req("POLYMARKET_PRIVATE_KEY"),
@@ -152,6 +157,10 @@ export function loadConfig() {
         targets,
         targetAddresses,
         targetSet: new Set(targetAddresses),
+        // What the feeds listen to: the live targets plus every dashboard copy
+        // wallet's target. Mutated at runtime; only targetSet is copied live.
+        watchSet: new Set(targetAddresses),
+        get watchAddresses() { return [...this.watchSet]; },
         sizingFor: (addr) => targetByAddress.get(String(addr || "").toLowerCase()) || first,
         // Defaults / first-target aliases (single-target call sites).
         copyTiers: first.copyTiers,
@@ -239,6 +248,10 @@ export function loadConfig() {
             .filter(Boolean),
         telegramFillTitle: (process.env.TELEGRAM_FILL_TITLE || "Bot filled").trim(),
         telegramCloseTitle: (process.env.TELEGRAM_CLOSE_TITLE || "Bot closed").trim(),
+
+        // ---- dashboard ----
+        // Local web UI for simulated copy wallets, on 127.0.0.1 only. 0 disables it.
+        uiPort: num("UI_PORT", 4600),
     };
 
     if (cfg.fixed && cfg.fixedAmount < 1) throw new Error("FIXED_AMOUNT must be >= 1 (CLOB minimum)");

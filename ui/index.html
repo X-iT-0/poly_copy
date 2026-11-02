@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copy Desk</title>
+<style>
+:root {
+  --bg: #0d1117; --panel: #151b23; --panel2: #1b222c; --line: #2a3340;
+  --text: #e6edf3; --muted: #8b98a8; --accent: #4f8cff;
+  --up: #2fbf71; --down: #f0566a; --warn: #e3a33b;
+  --radius: 10px; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root { --bg: #f5f7fa; --panel: #ffffff; --panel2: #f0f3f7; --line: #dde3ea;
+    --text: #17202b; --muted: #5d6b7c; --accent: #2563eb; --up: #138a4e; --down: #d22a43; --warn: #b7791f; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.up { color: var(--up); } .down { color: var(--down); }
+
+header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 12px 24px;
+  align-items: center; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 17px; margin: 0; letter-spacing: .3px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; border: 1px solid var(--line); background: var(--panel2); white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot.ok { background: var(--up); } .dot.bad { background: var(--down); }
+.totals { display: flex; gap: 22px; margin-left: auto; flex-wrap: wrap; }
+.stat small { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+.stat b { font-size: 16px; }
+
+.btn { border: 1px solid var(--line); background: var(--panel2); padding: 6px 12px; border-radius: 8px; cursor: pointer; }
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.danger { color: var(--down); }
+.btn.sm { padding: 3px 9px; font-size: 12px; }
+
+main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px;
+  cursor: pointer; transition: border-color .15s; }
+.card:hover { border-color: var(--muted); }
+.card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.card .top { display: flex; justify-content: space-between; gap: 8px; align-items: start; }
+.card h3 { margin: 0; font-size: 15px; }
+.card .addr { font-size: 12px; }
+.card .eq { font-size: 24px; font-weight: 650; margin: 10px 0 2px; }
+.kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+.kv div small { display: block; color: var(--muted); font-size: 11px; }
+.card .foot { display: flex; gap: 6px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+.run { color: var(--up); } .paused { color: var(--warn); }
+.empty { padding: 40px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); }
+
+section.detail { margin-top: 22px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.detail-head { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.detail-head h2 { margin: 0; font-size: 16px; }
+.tabs { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.tab { padding: 10px 14px; border: 0; background: none; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; }
+.tab.on { color: var(--text); border-bottom-color: var(--accent); }
+.pane { padding: 6px 0 10px; overflow-x: auto; }
+
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .4px; }
+td.r, th.r { text-align: right; }
+tr.copy { cursor: pointer; }
+tr.copy:hover td { background: var(--panel2); }
+tr.legs > td { background: var(--panel2); padding: 4px 12px 10px 28px; }
+tr.legs table th, tr.legs table td { padding: 4px 10px; border-bottom-color: transparent; font-size: 12.5px; }
+.tag { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 4px; border: 1px solid currentColor; }
+.mkt { max-width: 340px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom; }
+a { color: var(--accent); text-decoration: none; }
+
+.events { list-style: none; margin: 0; padding: 0; }
+.events li { padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: 13px; display: flex; gap: 12px; }
+.events .k { width: 64px; flex: none; font-weight: 700; font-size: 11px; padding-top: 2px; }
+.k-buy { color: var(--accent); } .k-sell { color: var(--up); } .k-resolve { color: var(--up); }
+.k-skip { color: var(--warn); } .k-error { color: var(--down); } .k-info { color: var(--muted); }
+
+form.settings { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px 18px; padding: 16px; }
+label.f { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+label.f input, label.f select { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; font-size: 14px; }
+label.f input:focus, label.f select:focus { outline: none; border-color: var(--accent); }
+label.f em { font-style: normal; font-size: 11px; opacity: .8; }
+.formfoot { grid-column: 1 / -1; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.err { color: var(--down); font-size: 13px; }
+
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(760px, 94vw); }
+dialog::backdrop { background: rgba(0,0,0,.55); }
+dialog h2 { margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--line); font-size: 16px; }
+.toast { position: fixed; bottom: 18px; right: 18px; background: var(--panel2); border: 1px solid var(--line);
+  padding: 10px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+.toast.show { opacity: 1; }
+@media (max-width: 640px) {
+  header, main { padding-left: 16px; padding-right: 16px; }
+  .totals { margin-left: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Copy Desk</h1>
+  <span class="pill">SIMULATION</span>
+  <span class="pill" id="liveMode" title="The .env live bot runs separately from these paper wallets">live bot: —</span>
+  <span class="pill" id="feed"><span class="dot"></span>feed</span>
+  <div class="totals">
+    <div class="stat"><small>Deposited</small><b class="mono" id="tDep">—</b></div>
+    <div class="stat"><small>Equity</small><b class="mono" id="tEq">—</b></div>
+    <div class="stat"><small>PnL</small><b class="mono" id="tPnl">—</b></div>
+  </div>
+  <button class="btn primary" id="addBtn">+ Add copy wallet</button>
+</header>
+
+<main>
+  <div class="grid" id="cards"></div>
+  <section class="detail" id="detail" hidden>
+    <div class="detail-head" id="dHead"></div>
+    <div class="tabs" id="tabs">
+      <button class="tab on" data-tab="copies">Copies</button>
+      <button class="tab" data-tab="open">Open positions</button>
+      <button class="tab" data-tab="activity">Activity</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </div>
+    <div class="pane" id="pane"></div>
+  </section>
+</main>
+
+<dialog id="addDlg">
+  <h2>New copy wallet</h2>
+  <form class="settings" id="addForm"></form>
+</dialog>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const usd = (x) => x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pnl = (x) => x == null || !isFinite(x) ? "—" : (x >= 0 ? "+" : "-") + "$" + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pct = (x) => x == null || !isFinite(x) ? "—" : (x >= 0 ? "+" : "") + x.toFixed(2) + "%";
+const cents = (p) => p == null || !isFinite(p) ? "—" : (Math.round(p * 1000) / 10) + "¢";
+const sh = (x) => x == null ? "—" : (Math.round(x * 100) / 100).toLocaleString();
+const cls = (x) => x > 0.005 ? "up" : x < -0.005 ? "down" : "";
+const short = (a) => a ? a.slice(0, 6) + "…" + a.slice(-4) : "";
+const time = (ms) => ms ? new Date(ms).toLocaleTimeString(undefined, { hour12: false }) + "." + String(ms % 1000).padStart(3, "0") : "—";
+const dateTime = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "—";
+const dur = (ms) => { if (ms == null || ms < 0) return "—"; const s = Math.round(ms / 1000); if (s < 60) return s + "s"; const m = Math.floor(s / 60); if (m < 60) return m + "m " + (s % 60) + "s"; return Math.floor(m / 60) + "h " + (m % 60) + "m"; };
+
+const FIELDS = [
+  ["name", "Name", "text", ""],
+  ["address", "Target wallet", "text", "0x… address to copy"],
+  ["capital", "Deposit (USD)", "number", "Raise to deposit, lower to withdraw", "1"],
+  ["delayMs", "Copy delay (ms)", "number", "Wait after target fill before copying", "50"],
+  ["sizeMode", "Sizing", "select", "", null, [["percent", "% of target trade"], ["fixed", "Fixed USD per trade"]]],
+  ["copyPercent", "Copy %", "number", "Used when sizing = %", "0.1"],
+  ["fixedUsd", "Fixed amount (USD)", "number", "Used when sizing = fixed", "1"],
+  ["minTradeUsd", "Min per trade (USD)", "number", "Smaller copies are bumped up (≥ $1)", "1"],
+  ["maxTradeUsd", "Max per trade (USD)", "number", "0 = no cap", "1"],
+  ["maxPositionUsd", "Max per market (USD)", "number", "0 = no cap", "1"],
+  ["maxSlippageCents", "Max slippage (¢)", "number", "Worse than target price; beyond = no fill", "0.1"],
+  ["priceMin", "Min share price", "number", "0 – 1", "0.01"],
+  ["priceMax", "Max share price", "number", "0 – 1", "0.01"],
+  ["sellMode", "Sell mode", "select", "", null, [["proportional", "Proportional to target"], ["full", "Close fully on any sell"]]],
+  ["feeBps", "Taker fee (bps)", "number", "Charged on each fill's notional", "1"],
+];
+const DEFAULTS = { name: "", address: "", capital: 20000, delayMs: 0, sizeMode: "percent", copyPercent: 100, fixedUsd: 10,
+  minTradeUsd: 1, maxTradeUsd: 0, maxPositionUsd: 0, maxSlippageCents: 2, priceMin: 0, priceMax: 1, sellMode: "proportional", feeBps: 0 };
+
+let state = { wallets: [], status: null };
+let detail = null;
+let selected = localGet("sel");
+let tab = localGet("tab") || "copies";
+const expanded = new Set();
+let ws;
+
+function localGet(k) { try { return localStorage.getItem("copydesk." + k); } catch { return null; } }
+function localSet(k, v) { try { v == null ? localStorage.removeItem("copydesk." + k) : localStorage.setItem("copydesk." + k, v); } catch {} }
+
+function toast(msg, bad) {
+  const t = $("#toast"); t.textContent = msg; t.style.color = bad ? "var(--down)" : "";
+  t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  return data;
+}
+
+// ---------- socket ----------
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => ws.send(JSON.stringify({ type: "select", id: selected }));
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type !== "state") return;
+    state = m;
+    if (selected && !m.wallets.some((w) => w.id === selected)) select(null);
+    detail = m.detail && m.detail.id === selected ? m.detail : null;
+    render();
+  };
+  ws.onclose = () => { setFeed(null); setTimeout(connect, 1500); };
+}
+function select(id) {
+  selected = id; localSet("sel", id);
+  detail = null;
+  if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "select", id }));
+  render();
+}
+
+// ---------- render ----------
+function setFeed(st) {
+  const f = $("#feed");
+  if (!st) { f.innerHTML = `<span class="dot bad"></span>dashboard disconnected`; return; }
+  f.innerHTML = `<span class="dot ${st.feed.healthy ? "ok" : "bad"}"></span>${esc(st.feed.name)} · ${st.watching} wallet(s)`;
+  $("#liveMode").textContent = st.liveTargets.length
+    ? `live bot: ${st.dryRun ? "DRY RUN" : "LIVE"} · ${st.liveTargets.length} target(s)`
+    : "live bot: no .env targets";
+}
+
+function render() {
+  setFeed(state.status);
+  const ws_ = state.wallets;
+  const dep = ws_.reduce((a, w) => a + w.deposited, 0);
+  const eq = ws_.reduce((a, w) => a + w.equity, 0);
+  $("#tDep").textContent = usd(dep);
+  $("#tEq").textContent = usd(eq);
+  const tp = $("#tPnl"); tp.textContent = pnl(eq - dep); tp.className = "mono " + cls(eq - dep);
+  renderCards();
+  renderDetail();
+}
+
+function renderCards() {
+  const el = $("#cards");
+  if (!state.wallets.length) {
+    el.innerHTML = `<div class="empty" style="grid-column:1/-1">No copy wallets yet. Click <b>+ Add copy wallet</b> to follow a target with its own capital and delay.</div>`;
+    return;
+  }
+  el.innerHTML = state.wallets.map((w) => {
+    const s = w.settings;
+    const pend = w.pending.length ? `<span class="pill" title="Copies waiting out the delay">${w.pending.length} waiting</span>` : "";
+    return `<div class="card ${w.id === selected ? "sel" : ""}" data-id="${w.id}">
+      <div class="top">
+        <div><h3>${esc(s.name)}</h3><span class="addr mono muted">${short(s.address)}</span></div>
+        <span class="pill ${w.running ? "run" : "paused"}">${w.running ? "● Running" : "❚❚ Paused"}</span>
+      </div>
+      <div class="eq mono">${usd(w.equity)}</div>
+      <div class="mono"><span class="${cls(w.pnl)}">${pnl(w.pnl)} (${pct(w.pnlPct)})</span> <span class="muted">on ${usd(w.deposited)}</span></div>
+      <div class="kv mono">
+        <div><small>Cash</small>${usd(w.cash)}</div>
+        <div><small>In positions</small>${usd(w.positionsValue)}</div>
+        <div><small>Realized</small><span class="${cls(w.realizedPnl)}">${pnl(w.realizedPnl)}</span></div>
+        <div><small>Open</small>${w.openCount}</div>
+        <div><small>Closed</small>${w.closedCount}</div>
+        <div><small>Win rate</small>${w.winRate == null ? "—" : w.winRate.toFixed(0) + "%"} <span class="muted" style="font-size:11px">${w.wins}/${w.losses}</span></div>
+      </div>
+      <div class="foot">
+        <button class="btn sm" data-act="${w.running ? "pause" : "start"}" data-id="${w.id}">${w.running ? "Pause" : "Start"}</button>
+        <span class="pill">delay ${s.delayMs} ms</span>
+        <span class="pill">${s.sizeMode === "fixed" ? usd(s.fixedUsd) : s.copyPercent + "%"}</span>
+        ${pend}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderDetail() {
+  const sec = $("#detail");
+  const w = state.wallets.find((x) => x.id === selected);
+  if (!w) { sec.hidden = true; return; }
+  sec.hidden = false;
+  const s = w.settings;
+  $("#dHead").innerHTML = `
+    <h2>${esc(s.name)}</h2>
+    <span class="mono muted">${esc(s.address)}</span>
+    <span class="pill ${w.running ? "run" : "paused"}">${w.running ? "Running" : "Paused"}</span>
+    <span class="mono">Equity <b>${usd(w.equity)}</b></span>
+    <span class="mono">PnL <b class="${cls(w.pnl)}">${pnl(w.pnl)}</b></span>
+    <span class="mono muted">fees ${usd(w.fees)}</span>
+    <span style="margin-left:auto;display:flex;gap:8px">
+      <button class="btn sm" data-act="${w.running ? "pause" : "start"}" data-id="${w.id}">${w.running ? "Pause" : "Start"}</button>
+      <button class="btn sm" data-act="close">Close</button>
+    </span>`;
+  for (const b of document.querySelectorAll(".tab")) b.classList.toggle("on", b.dataset.tab === tab);
+  const pane = $("#pane");
+  if (tab === "settings") {
+    // Render once per visit so pushes never clobber unsaved edits.
+    if (pane.dataset.for === "settings:" + w.id) return;
+    pane.dataset.for = "settings:" + w.id;
+    pane.innerHTML = `<form class="settings" id="setForm">${formFields(s)}
+      <div class="formfoot">
+        <button class="btn primary" type="submit">Save settings</button>
+        <button class="btn" type="button" data-act="reset" data-id="${w.id}">Reset history</button>
+        <button class="btn danger" type="button" data-act="delete" data-id="${w.id}">Delete wallet</button>
+        <span class="err" id="setErr"></span>
+      </div></form>`;
+    return;
+  }
+  pane.dataset.for = tab;
+  if (!detail) { pane.innerHTML = `<p class="muted" style="padding:16px">Loading…</p>`; return; }
+  if (tab === "copies") pane.innerHTML = copiesTable(detail);
+  else if (tab === "open") pane.innerHTML = openTable(detail);
+  else pane.innerHTML = eventsList(detail);
+}
+
+function copiesTable(d) {
+  const pending = d.pending.map((p) => `<tr><td><span class="tag" style="color:var(--warn)">WAIT</span></td>
+    <td colspan="9"><span class="mkt">${esc(p.slug)} : ${esc(p.outcome)}</span> — ${p.side} at target ${cents(p.targetPrice)}, fires in ${Math.max(0, p.dueAt - state.now)} ms</td></tr>`).join("");
+  if (!d.copies.length && !pending) return `<p class="muted" style="padding:16px">No copies yet. When the target trades, each copy appears here and is settled when the target exits or the market resolves.</p>`;
+  const marks = new Map(d.open.map((o) => [o.copyId, o]));
+  const rows = d.copies.map((c) => {
+    const buys = c.legs.filter((l) => l.side === "BUY");
+    const firstT = buys[0]?.target;
+    const entry = c.boughtShares ? c.boughtUsd / c.boughtShares : null;
+    const exit = c.soldShares ? c.soldUsd / c.soldShares : null;
+    const cost = c.boughtUsd + buys.reduce((a, l) => a + l.fee, 0);
+    const o = marks.get(c.id);
+    const result = c.status === "open" ? c.realizedPnl + (o ? o.unrealized : 0) : c.realizedPnl;
+    const avgLag = buys.length ? buys.reduce((a, l) => a + l.lagMs, 0) / buys.length : null;
+    const slip = entry != null && firstT ? (entry - firstT.price) * 100 : null;
+    let tag;
+    if (c.status === "open") tag = `<span class="tag" style="color:var(--accent)">OPEN</span>`;
+    else if (String(c.closeReason).startsWith("resolved")) tag = `<span class="tag ${cls(c.realizedPnl)}">${c.realizedPnl >= 0 ? "WON" : "LOST"}</span>`;
+    else tag = `<span class="tag ${cls(c.realizedPnl)}">CLOSED</span>`;
+    const link = c.eventSlug ? `<a href="https://polymarket.com/event/${encodeURIComponent(c.eventSlug)}" target="_blank" rel="noopener">↗</a>` : "";
+    const open = expanded.has(c.id);
+    return `<tr class="copy" data-copy="${c.id}">
+      <td>${tag}</td>
+      <td><span class="mkt" title="${esc(c.title || c.slug)}">${esc(c.slug)}</span> <b>${esc(c.outcome)}</b> ${link}</td>
+      <td class="mono">${dateTime(c.openedAt)}</td>
+      <td class="mono r">${cents(firstT?.price)} → ${cents(entry)} <span class="${slip > 0.05 ? "down" : "muted"}">${slip == null ? "" : (slip >= 0 ? "+" : "") + slip.toFixed(1) + "¢"}</span></td>
+      <td class="mono r">${usd(cost)}</td>
+      <td class="mono r">${c.status === "open" ? (o?.mark != null ? cents(o.mark) + " <span class=muted>bid</span>" : "—") : cents(exit)}</td>
+      <td class="mono r">${avgLag == null ? "—" : Math.round(avgLag) + " ms"}</td>
+      <td class="mono r"><b class="${cls(result)}">${pnl(result)}</b>${c.status === "open" ? " <span class=muted>unrl</span>" : ""}</td>
+      <td class="mono r ${cls(result)}">${cost ? pct((result / cost) * 100) : "—"}</td>
+      <td class="mono r">${dur((c.closedAt || state.now) - c.openedAt)}</td>
+    </tr>${open ? legsRow(c) : ""}`;
+  }).join("");
+  return `<table><thead><tr><th>Status</th><th>Market</th><th>Opened</th><th class="r">Target → our entry</th><th class="r">Cost</th>
+    <th class="r">Exit</th><th class="r">Lag</th><th class="r">Result</th><th class="r">ROI</th><th class="r">Held</th></tr></thead>
+    <tbody>${pending}${rows}</tbody></table>`;
+}
+
+function legsRow(c) {
+  const rows = c.legs.map((l) => `<tr>
+    <td><b class="${l.side === "BUY" ? "" : "up"}">${l.side}</b></td>
+    <td class="mono">${l.target ? time(l.target.at) : "—"}</td>
+    <td class="mono r">${l.target ? cents(l.target.price) + " · " + usd(l.target.usd) : "—"}</td>
+    <td class="mono">${time(l.at)}</td>
+    <td class="mono r">${cents(l.priceAvg)} · ${sh(l.shares)} sh · ${usd(l.usd)}</td>
+    <td class="mono r">${l.side === "RESOLVE" ? "—" : cents(l.limit)}</td>
+    <td class="mono r">${l.side === "RESOLVE" ? "—" : l.lagMs + " ms"}</td>
+    <td class="mono r">${l.levels || "—"}</td>
+    <td>${l.partial ? `<span style="color:var(--warn)">partial</span>` : ""} ${l.fee ? `<span class="muted">fee ${usd(l.fee)}</span>` : ""}</td>
+  </tr>`).join("");
+  return `<tr class="legs"><td colspan="10"><table><thead><tr><th>Leg</th><th>Target time</th><th class="r">Target fill</th><th>Our time</th>
+    <th class="r">Our fill</th><th class="r">Limit</th><th class="r">Lag</th><th class="r">Levels</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="muted" style="font-size:12px;padding:4px 10px">${c.closeReason ? "Closed: " + esc(c.closeReason) + " · " : ""}realized ${pnl(c.realizedPnl)} · bought ${sh(c.boughtShares)} sh / ${usd(c.boughtUsd)} · sold ${sh(c.soldShares)} sh / ${usd(c.soldUsd)}</div></td></tr>`;
+}
+
+function openTable(d) {
+  if (!d.open.length) return `<p class="muted" style="padding:16px">No open positions.</p>`;
+  return `<table><thead><tr><th>Market</th><th class="r">Shares</th><th class="r">Avg</th><th class="r">Bid / Ask</th>
+    <th class="r">Cost</th><th class="r" title="Valued at the best bid">Value (bid)</th><th class="r">Unrealized</th><th class="r">Held</th></tr></thead><tbody>${
+    d.open.map((p) => `<tr><td><span class="mkt">${esc(p.slug)}</span> <b>${esc(p.outcome)}</b></td>
+      <td class="mono r">${sh(p.shares)}</td><td class="mono r">${cents(p.avgPrice)}</td>
+      <td class="mono r">${cents(p.bid)} / ${cents(p.ask)}</td><td class="mono r">${usd(p.costUsd)}</td>
+      <td class="mono r">${usd(p.value)}</td><td class="mono r ${cls(p.unrealized)}">${pnl(p.unrealized)}</td>
+      <td class="mono r">${dur(state.now - p.openedAt)}</td></tr>`).join("")}</tbody></table>`;
+}
+
+function eventsList(d) {
+  if (!d.events.length) return `<p class="muted" style="padding:16px">No activity yet.</p>`;
+  return `<ul class="events">${d.events.map((e) => `<li><span class="mono muted">${dateTime(e.at)}</span>
+    <span class="k k-${e.kind}">${e.kind.toUpperCase()}</span><span>${esc(e.msg)}</span></li>`).join("")}</ul>`;
+}
+
+function formFields(s) {
+  return FIELDS.map(([k, label, type, hint, step, opts]) => {
+    const v = s[k] ?? "";
+    const input = type === "select"
+      ? `<select name="${k}">${opts.map(([val, txt]) => `<option value="${val}" ${val === v ? "selected" : ""}>${txt}</option>`).join("")}</select>`
+      : `<input name="${k}" type="${type}" value="${esc(v)}" ${step ? `step="${step}"` : ""} ${k === "address" ? 'spellcheck="false" autocomplete="off" class="mono"' : ""}>`;
+    return `<label class="f">${label}${input}${hint ? `<em>${hint}</em>` : ""}</label>`;
+  }).join("");
+}
+
+function readForm(form) {
+  const out = {};
+  for (const [k, , type] of FIELDS) {
+    const el = form.elements[k];
+    if (!el) continue;
+    out[k] = type === "number" ? Number(el.value) : el.value;
+  }
+  return out;
+}
+
+// ---------- events ----------
+document.addEventListener("click", async (e) => {
+  const actEl = e.target.closest("[data-act]");
+  if (actEl) {
+    e.stopPropagation();
+    const { act, id } = actEl.dataset;
+    try {
+      if (act === "close") return select(null);
+      if (act === "start" || act === "pause") await api("POST", `/api/wallets/${id}/${act}`);
+      if (act === "reset") {
+        if (!confirm("Reset this wallet? Cash goes back to the deposit and all copy history is cleared.")) return;
+        await api("POST", `/api/wallets/${id}/reset`); toast("Wallet reset");
+      }
+      if (act === "delete") {
+        if (!confirm("Delete this copy wallet and its history?")) return;
+        await api("DELETE", `/api/wallets/${id}`); select(null); toast("Wallet deleted");
+      }
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
+  const card = e.target.closest(".card");
+  if (card) return select(card.dataset.id === selected ? null : card.dataset.id);
+  const t = e.target.closest(".tab");
+  if (t) { tab = t.dataset.tab; localSet("tab", tab); $("#pane").dataset.for = ""; return renderDetail(); }
+  const row = e.target.closest("tr.copy");
+  if (row && !e.target.closest("a")) {
+    const id = row.dataset.copy;
+    expanded.has(id) ? expanded.delete(id) : expanded.add(id);
+    renderDetail();
+  }
+});
+
+document.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  if (form.id === "setForm") {
+    try {
+      await api("PATCH", `/api/wallets/${selected}`, readForm(form));
+      $("#setErr").textContent = ""; $("#pane").dataset.for = ""; toast("Settings saved");
+    } catch (err) { $("#setErr").textContent = err.message; }
+  } else if (form.id === "addForm") {
+    const body = readForm(form);
+    body.running = form.elements.running.checked;
+    try {
+      const w = await api("POST", "/api/wallets", body);
+      $("#addDlg").close(); select(w.id); toast("Copy wallet added");
+    } catch (err) { $("#addErr").textContent = err.message; }
+  }
+});
+
+$("#addBtn").addEventListener("click", () => {
+  const f = $("#addForm");
+  f.innerHTML = formFields({ ...DEFAULTS, name: `Copy wallet ${state.wallets.length + 1}` }) + `
+    <div class="formfoot">
+      <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="running" checked> Start copying now</label>
+      <span style="margin-left:auto"></span>
+      <span class="err" id="addErr"></span>
+      <button class="btn" type="button" onclick="this.closest('dialog').close()">Cancel</button>
+      <button class="btn primary" type="submit">Create</button>
+    </div>`;
+  $("#addDlg").showModal();
+  f.elements.address.focus();
+});
+
+connect();
+</script>
+</body>
+</html>

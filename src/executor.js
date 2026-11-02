@@ -7,6 +7,7 @@ import { createWalletClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { polygon } from "viem/chains";
 import { fmt } from "./logger.js";
+import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
 
 // The CLOB rejects resting (GTC) orders below this size: "Size (1.25) lower
 // than the minimum: 5". Market/FAK orders are bound by $1 notional instead, so
@@ -487,17 +488,14 @@ export class Executor {
         // never pay worse than the target did - we just cannot be the maker.
         const canRest = size >= MIN_LIMIT_SHARES;
 
-        if (this.cfg.dryRun) {
-            const usd = isBuy ? amount : size * restPrice;
-            const how = canRest
-                ? `would rest ${fmt.shares(size)} @ ${fmt.cents(restPrice)}c`
-                : `${fmt.shares(size)} < ${MIN_LIMIT_SHARES} share minimum, would take @ ${fmt.cents(limit)}c`;
-            this.log.info(`Passive ${side} (dry run): ${how}`);
-            return { shares: size, usd, priceAvg: canRest ? restPrice : limit, dryRun: true };
-        }
-
         let fill;
-        if (canRest) {
+        if (this.cfg.dryRun) {
+            // A resting order's fill depends on queue position, which a book
+            // snapshot cannot tell us. Booking it as filled would invent
+            // profit, so dry run treats it as unfilled and goes to the fallback.
+            this.log.info(`Passive ${side} (dry run): resting fills are not simulated - treating as unfilled`);
+            fill = null;
+        } else if (canRest) {
             fill = await this._restAndWork(tokenId, side, size, restPrice, meta);
         } else {
             this.log.info(
@@ -698,11 +696,7 @@ export class Executor {
         // the exchange decide; a genuine miss comes back as "no orders found
         // to match", which costs one round-trip and nothing else.
 
-        if (this.cfg.dryRun) {
-            return isBuy
-                ? { shares: amount / worstPrice, usd: amount, priceAvg: worstPrice, dryRun: true }
-                : { shares: amount, usd: amount * worstPrice, priceAvg: worstPrice, dryRun: true };
-        }
+        if (this.cfg.dryRun) return this._dryRunFak(tokenId, isBuy, amount, worstPrice);
         // Never await CLOB meta on the first POST. Prefetch / a prior fill
         // already seeded tick+negRisk; otherwise assume 0.01 / not neg-risk
         // (crypto up/down). A reject retries once with a live fetch.
@@ -724,6 +718,43 @@ export class Executor {
         this.lastOrderNote = posted.error?.message || "order rejected";
         this.log.warn(`${isBuy ? "Buy" : "Sell"} rejected: ${this.lastOrderNote}`);
         return null;
+    }
+
+    /**
+     * Dry-run FAK: walk the live CLOB book up to the limit, the way the
+     * exchange would match it. Filling at the limit price instead booked every
+     * buy at the worst allowed price (99.9c with a wide slippage setting).
+     */
+    async _dryRunFak(tokenId, isBuy, amount, worstPrice) {
+        let book;
+        try {
+            book = await fetchBook(this.cfg.clobHost, tokenId);
+        } catch (e) {
+            this.lastOrderNote = `dry run: order book unavailable (${e.message})`;
+            return null;
+        }
+        const fill = isBuy ? walkBuy(book, amount, worstPrice) : walkSell(book, amount, worstPrice);
+        if (!(fill.shares > 0)) {
+            const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty book";
+            this.lastOrderNote = `no liquidity within ${fmt.cents(worstPrice)}c limit (best ${best}, dry run)`;
+            return null;
+        }
+        if (fill.partial) {
+            this.log.info(
+                `Dry-run ${isBuy ? "buy" : "sell"} partial: ${isBuy ? `$${fmt.usd(fill.usd)} of $${fmt.usd(amount)}` : `${fmt.shares(fill.shares)} of ${fmt.shares(amount)} shares`} ` +
+                `within ${fmt.cents(worstPrice)}c`
+            );
+        }
+        const at = Date.now();
+        return {
+            shares: fill.shares,
+            usd: fill.usd,
+            priceAvg: fill.priceAvg,
+            status: "matched",
+            dryRun: true,
+            repliedAt: at,
+            filledAt: at,
+        };
     }
 
     async _postSignedFak(tokenId, side, amount, worstPrice, meta, refPrice) {

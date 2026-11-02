@@ -8,6 +8,8 @@ import { UserFeed } from "./userfeed.js";
 import { PolyNodeWatcher } from "./polynode.js";
 import { SeenSet } from "./seen.js";
 import { Telegram } from "./telegram.js";
+import { SimEngine } from "./sim.js";
+import { UiServer } from "./server.js";
 
 const cfg = loadConfig();
 const log = new Logger("logs");
@@ -15,6 +17,21 @@ const book = new Book("logs", log, cfg.targetAddresses);
 const fillSeen = new SeenSet("logs", log);
 const executor = new Executor(cfg, log);
 const telegram = new Telegram(cfg, log);
+const sim = new SimEngine(cfg, log, "logs");
+let polynode = null;
+let watcher = null;
+
+/** Feeds listen to the live targets plus every dashboard copy wallet's target. */
+function syncWatchSet() {
+    const next = new Set([...cfg.targetSet, ...sim.addresses()]);
+    const same = next.size === cfg.watchSet.size && [...next].every((a) => cfg.watchSet.has(a));
+    if (same) return;
+    cfg.watchSet.clear();
+    for (const a of next) cfg.watchSet.add(a);
+    log.info(`Watching ${cfg.watchSet.size} wallet(s) (${cfg.targetSet.size} live, rest simulated)`);
+    polynode?.refreshWallets();
+    watcher?.refreshWallets();
+}
 telegram.setBalanceSource(async () => {
     const cash = await executor.cashUsd({ refresh: true });
     if (cash == null) return null;
@@ -89,6 +106,13 @@ function skipCopy(t, reason) {
 }
 
 function onTargetTrade(t) {
+    // Paper wallets run after the live order is on its way, never before it.
+    setImmediate(() => {
+        try { sim.onTargetTrade(t); } catch (e) { log.error(`Sim ${e.stack || e.message}`); }
+    });
+    // Dashboard-only targets are watched for the simulator, never copied live.
+    if (!cfg.targetSet.has(t.target)) return;
+
     const sizing = cfg.sizingFor(t.target);
     t.n = sizing?.index;
     if (cfg.fixed) {
@@ -274,13 +298,15 @@ async function copySell(t, shareFraction) {
         return;
     }
     if (fill.tentative) {
-        book.releaseReserved(t.asset, shares);
-        setImmediate(() => finalizeTentative("SELL", t, fill, null));
+        // Keep the reservation until the confirmed size is known;
+        // finalizeTentative releases it either way.
+        setImmediate(() => finalizeTentative("SELL", t, fill, null, shares));
         return;
     }
     if (fill.shares < shares) book.releaseReserved(t.asset, shares - fill.shares);
     t.filledAt = fill.repliedAt || Date.now();
     const rec = book.recordSell(t.asset, fill.shares, fill.usd, fill.priceAvg, t);
+    if (!rec) book.releaseReserved(t.asset, fill.shares);
     if (cfg.fixed) book.applyCopiedTargetSell(t.target, t.asset, t.usdSize);
     const sellNote =
         `Selling ${fmt.shares(shares)} / ${fmt.shares(pos.shares)} shares ` +
@@ -309,14 +335,18 @@ function reportCopy(side, t, fill, rec, copyNote) {
         log.info(`Fill ${side} order ${fill.orderID || ""}: ${fmt.shares(fill.shares)} shares / $${fmt.usd(fill.usd)} (status ${fill.status || "matched"})`);
     }
     if (side === "BUY") {
+        // Confirm always, not only when Telegram asks, so the book's numbers
+        // never depend on whether alerts are configured.
+        const confirmed = confirmAndAdjust("BUY", t, fill, rec);
         telegram.filled({
             t,
             fill,
             pos: rec.pos,
-            prepare: () => confirmThenAlert("BUY", t, fill, rec),
+            prepare: () => confirmed,
         });
         executor.priceFeed?.watch(t.asset);
     } else if (rec) {
+        const confirmed = confirmAndAdjust("SELL", t, fill, rec);
         telegram.closed({
             t,
             fill,
@@ -325,14 +355,20 @@ function reportCopy(side, t, fill, rec, copyNote) {
             totalPnl: book.realizedPnl,
             remaining: rec.remaining,
             basisUsd: rec.basisUsd,
-            prepare: () => confirmThenAlert("SELL", t, fill, rec),
+            prepare: () => confirmed,
         });
     }
 }
 
-async function finalizeTentative(side, t, fill, copyNote) {
-    const confirmed = await executor.confirmFill(fill, side);
+async function finalizeTentative(side, t, fill, copyNote, reservedShares = 0) {
+    let confirmed = null;
+    try {
+        confirmed = await executor.confirmFill(fill, side);
+    } catch (e) {
+        log.warn(`Confirm ${side} ${fill.orderID || ""}: ${e.message}`);
+    }
     if (!confirmed?.confirmed || !(confirmed.shares > 0)) {
+        book.releaseReserved(t.asset, reservedShares);
         log.info(targetLine(t));
         if (copyNote) log.info(`${copyNote}${lagNote(t)}`);
         skipCopy(t, `delayed FAK never matched (${fill.orderID || "no id"})`);
@@ -349,39 +385,60 @@ async function finalizeTentative(side, t, fill, copyNote) {
         return;
     }
     const rec = book.recordSell(t.asset, done.shares, done.usd, done.priceAvg, t);
+    // recordSell released what it booked; free whatever else was reserved.
+    book.releaseReserved(t.asset, reservedShares - (rec?.shares || 0));
     if (cfg.fixed) book.applyCopiedTargetSell(t.target, t.asset, t.usdSize);
     reportCopy("SELL", t, done, rec, copyNote);
 }
 
-async function confirmThenAlert(side, t, fill, rec) {
-    const confirmed = await executor.confirmFill(fill, side);
+/**
+ * Swap the preliminary fill for the exchange-confirmed one and book any
+ * difference into the position and realized PnL. Dry run confirms at once.
+ * Never rejects: the result also feeds the Telegram alert.
+ */
+async function confirmAndAdjust(side, t, fill, rec) {
+    let confirmed = null;
+    try {
+        confirmed = await executor.confirmFill(fill, side);
+    } catch (e) {
+        log.warn(`Confirm ${side} ${fill.orderID || ""}: ${e.message}`);
+    }
     let pos = rec.pos;
+    let pnl = rec.pnl;
+    // What the book recorded (a sell may have been clamped to our holding).
+    const bookedShares = side === "BUY" ? rec.shares : rec.shares ?? fill.shares;
+    const bookedUsd = side === "BUY" ? rec.usd : rec.proceedsUsd ?? fill.usd;
     if (
         confirmed?.confirmed &&
-        side === "BUY" &&
-        (Math.abs((confirmed.shares || 0) - fill.shares) > 1e-6 ||
-            Math.abs((confirmed.usd || 0) - fill.usd) > 1e-6)
+        confirmed.shares > 0 &&
+        (Math.abs(confirmed.shares - bookedShares) > 1e-6 || Math.abs(confirmed.usd - bookedUsd) > 1e-6)
     ) {
-        const adjusted = book.adjustBuy(t.asset, t.target, fill.shares, fill.usd, confirmed.shares, confirmed.usd);
-        if (adjusted) pos = adjusted;
+        if (side === "BUY") {
+            const adjusted = book.adjustBuy(t.asset, t.target, rec, confirmed.shares, confirmed.usd);
+            if (adjusted) pos = adjusted;
+        } else {
+            pnl += book.adjustSell(t.asset, t.target, rec, bookedShares, bookedUsd, confirmed.shares, confirmed.usd);
+        }
         log.info(
             `Confirmed ${side} ${fill.orderID || ""}: ${fmt.shares(confirmed.shares)} shares / $${fmt.usd(confirmed.usd)} ` +
-            `@ ${fmt.cents(confirmed.priceAvg)}c (was ${fmt.cents(fill.priceAvg)}c placeholder)`
+            `@ ${fmt.cents(confirmed.priceAvg)}c (booked ${fmt.shares(bookedShares)} / $${fmt.usd(bookedUsd)})`
         );
     }
+    const now = book.position(t.asset);
     return {
         t,
         fill: confirmed || fill,
         pos,
-        pnl: rec.pnl,
+        pnl,
         totalPnl: book.realizedPnl,
-        remaining: rec.remaining,
+        remaining: side === "SELL" ? { shares: now?.shares || 0, costUsd: now?.costUsd || 0 } : rec.remaining,
         basisUsd: rec.basisUsd,
     };
 }
 
 /** Instant settle from market WS `market_resolved` events. */
 function onMarketResolved(tokenId, price) {
+    sim.onResolved(tokenId, price);
     if (settling.has(tokenId)) return;
     const pos = book.position(tokenId);
     if (!pos || pos.shares <= 0) return;
@@ -462,9 +519,11 @@ async function seedTargetPositions() {
     if (counts.some((n) => n > 0)) book._save();
 }
 
+const startedAt = Date.now();
+
 async function main() {
     log.info("======================================================");
-    log.info(`Polymarket copy bot starting | ${cfg.targets.length} target(s)`);
+    log.info(`Polymarket copy bot starting | ${cfg.targets.length} live target(s) | ${sim.wallets.size} simulated copy wallet(s)`);
     for (const t of cfg.targets) {
         const sizing = cfg.fixed
             ? `fixed $${cfg.fixedAmount} per buy`
@@ -502,6 +561,7 @@ async function main() {
 
     const prices = new PriceFeed(log, onMarketResolved);
     executor.setPriceFeed(prices);
+    sim.setPriceFeed(prices);
     prices.start();
 
     // Re-watch any restored open positions so we get live BBO + resolution.
@@ -511,9 +571,12 @@ async function main() {
     }
 
     await seedTargetPositions();
+    await sim.seedAll();
+    sim.bootstrap(cfg.targets.map((t) => t.address));
+    syncWatchSet();
+    sim.onAddressesChanged(syncWatchSet);
 
-    const polynode = new PolyNodeWatcher(cfg, log, onTargetTrade, fillSeen);
-    let watcher = null;
+    polynode = new PolyNodeWatcher(cfg, log, onTargetTrade, fillSeen);
     if (polynode.start()) {
         log.info(
             cfg.peakEnable
@@ -525,11 +588,29 @@ async function main() {
         watcher = new TargetWatcher(cfg, log, onTargetTrade, fillSeen);
         watcher.start();
     }
-    setInterval(() => checkResolutions().catch(() => {}), 60_000);
-    log.info(`Watching ${cfg.targets.length} target(s)... (Ctrl+C to stop)`);
+    setInterval(() => {
+        checkResolutions().catch(() => {});
+        sim.checkResolutions().catch(() => {});
+    }, 60_000);
+
+    let ui = null;
+    if (cfg.uiPort > 0) {
+        ui = new UiServer(cfg, log, sim, () => ({
+            dryRun: cfg.dryRun,
+            liveTargets: cfg.targetAddresses,
+            watching: cfg.watchSet.size,
+            feed: cfg.polynodeKey
+                ? { name: "PolyNode", healthy: !!polynode.healthy }
+                : { name: "Polymarket RTDS", healthy: !!watcher?.wsHealthy },
+            startedAt,
+        }));
+        ui.start();
+    }
+    log.info(`Watching ${cfg.watchSet.size} wallet(s)... (Ctrl+C to stop)`);
 
     const shutdown = () => {
         log.info("Shutting down");
+        ui?.stop();
         watcher?.stop();
         polynode.stop();
         executor.stop();
@@ -540,6 +621,7 @@ async function main() {
                 prices.stop();
                 users.stop();
                 book.flush();
+                sim.flush();
                 setTimeout(() => process.exit(0), 300);
             });
     };

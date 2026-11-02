@@ -80,13 +80,31 @@ export class PolyNodeWatcher {
         this.healthy = false;
         this.stats = { events: 0, mine: 0, pending: 0, stale: 0 };
         this._needles = [];
-        for (const addr of cfg.targetAddresses) {
-            this._needles.push(addr);
+        this._buildNeedles();
+    }
+
+    _buildNeedles() {
+        const needles = [];
+        for (const addr of this.cfg.watchAddresses) {
+            needles.push(addr);
             try {
                 const checksummed = getAddress(addr);
-                if (checksummed !== addr) this._needles.push(checksummed);
+                if (checksummed !== addr) needles.push(checksummed);
             } catch { /* keep lowercase */ }
         }
+        this._needles = needles;
+    }
+
+    /** Watched wallets changed (dashboard): resubscribe with the new list. */
+    refreshWallets() {
+        this._buildNeedles();
+        if (this.stopped || !this.cfg.polynodeKey) return;
+        if (this.cfg.watchSet.size === 0) {
+            this._dropSocket(true);
+            this.healthy = false;
+            return;
+        }
+        this._connect();
     }
 
     start() {
@@ -140,6 +158,8 @@ export class PolyNodeWatcher {
     _connect() {
         if (this.stopped) return;
         this._dropSocket(true);
+        // An empty wallet filter would subscribe to every fill on Polymarket.
+        if (this.cfg.watchSet.size === 0) return;
         // The key is a query parameter, so it must never reach the logs.
         const url = `${this.cfg.polynodeWsUrl}?key=${encodeURIComponent(this.cfg.polynodeKey)}`;
         this.log.info(`Connecting to PolyNode ${this.cfg.polynodeWsUrl} ...`);
@@ -230,7 +250,7 @@ export class PolyNodeWatcher {
     _filters() {
         const now = Date.now();
         const filters = {
-            wallets: this.cfg.targetAddresses,
+            wallets: this.cfg.watchAddresses,
             status: "pending",
             snapshot_count: 20,
         };
@@ -245,7 +265,7 @@ export class PolyNodeWatcher {
         if (msg.type === "heartbeat" || msg.type === "pong") return;
         if (msg.type === "subscribed") {
             this._live = true;
-            this.log.info(`PolyNode subscribed (${msg.subscription_type || "fills"}) pending for ${this.cfg.targetAddresses.length} wallet(s)`);
+            this.log.info(`PolyNode subscribed (${msg.subscription_type || "fills"}) pending for ${this.cfg.watchSet.size} wallet(s)`);
             return;
         }
         if (msg.type === "error") {
@@ -288,7 +308,7 @@ export class PolyNodeWatcher {
     _emitFill(d, walletRaw, rxAt, parent, eventAt) {
         this.stats.events++;
         const wallet = walletRaw ? String(walletRaw).toLowerCase() : "";
-        if (!this.cfg.targetSet.has(wallet)) return;
+        if (!this.cfg.watchSet.has(wallet)) return;
 
         const side = fillSide(d.side);
         if (!side) return;
