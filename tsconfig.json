@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+
+    // The bot is plain ESM JavaScript; `npm run build` type-checks it and
+    // emits the runnable output to dist/ (dist/src/, dist/tools/).
+    "allowJs": true,
+    "checkJs": true,
+    "outDir": "dist",
+    "rootDir": ".",
+    "sourceMap": true,
+    "declaration": false,
+
+    // Untyped JS: the implicit-any / null-strictness families are pure noise
+    // here, so keep the checks that catch real mistakes (typos, wrong arity,
+    // bad property access, unreachable imports) and drop the rest.
+    "strict": false,
+    "noImplicitAny": false,
+    "strictNullChecks": false,
+    "useUnknownInCatchVariables": false,
+
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true
+  },
+  "include": ["src/**/*", "tools/**/*"],
+  "exclude": ["dist", "node_modules"]
+}

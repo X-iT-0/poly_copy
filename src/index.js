@@ -1,0 +1,553 @@
+import { loadConfig } from "./config.js";
+import { Logger, fmt } from "./logger.js";
+import { Book } from "./book.js";
+import { Executor } from "./executor.js";
+import { TargetWatcher } from "./watcher.js";
+import { PriceFeed } from "./prices.js";
+import { UserFeed } from "./userfeed.js";
+import { PolyNodeWatcher } from "./polynode.js";
+import { SeenSet } from "./seen.js";
+import { Telegram } from "./telegram.js";
+
+const cfg = loadConfig();
+const log = new Logger("logs");
+const book = new Book("logs", log, cfg.targetAddresses);
+const fillSeen = new SeenSet("logs", log);
+const executor = new Executor(cfg, log);
+const telegram = new Telegram(cfg, log);
+telegram.setBalanceSource(async () => {
+    const cash = await executor.cashUsd({ refresh: true });
+    if (cash == null) return null;
+    return { cash, equity: cash + book.markValue(executor.priceFeed) };
+});
+
+function shortAddr(addr) {
+    const a = String(addr || "");
+    return a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a;
+}
+
+// One lane per (target, token). Targets never wait on each other.
+// Same-target sells still wait for that target's in-flight copies on the token.
+const laneQueues = new Map();
+const lastBuyAt = new Map();
+const settling = new Set(); // tokenIds currently being closed via resolution
+
+function laneKey(target, asset) {
+    return `${String(target || "").toLowerCase()}|${asset}`;
+}
+
+/**
+ * Per-target, per-token ordering.
+ *
+ * Buys fire immediately and in parallel across every target and every fill.
+ * Sells wait only on that same target's in-flight work on that token, so
+ * target B never sits behind target A's round-trip.
+ *
+ * Settlements wait for every lane on the token, since they close the
+ * combined position.
+ */
+function enqueueLane(target, asset, fn, parallel = false) {
+    const key = laneKey(target, asset);
+    const prev = laneQueues.get(key) || Promise.resolve();
+    let started;
+    if (parallel) {
+        try { started = Promise.resolve(fn()); }
+        catch (e) { started = Promise.reject(e); }
+    } else {
+        started = prev.then(fn);
+    }
+    const guarded = started.catch((e) => log.error(`[${asset.slice(0, 10)}..] ${e.stack || e.message}`));
+    laneQueues.set(key, Promise.allSettled([prev, guarded]).then(() => {}));
+}
+
+function waitAssetLanes(asset) {
+    const waits = [];
+    const suffix = `|${asset}`;
+    for (const [key, p] of laneQueues) {
+        if (key.endsWith(suffix)) waits.push(p);
+    }
+    return waits.length ? Promise.allSettled(waits) : Promise.resolve();
+}
+
+function lagNote(t) {
+    if (!t?.detectedAt) return "";
+    return ` | ${Date.now() - t.detectedAt}ms`;
+}
+
+function targetLine(t) {
+    return (
+        `${fmt.targetTag(t)} ${shortAddr(t.target)} ${t.side} ${fmt.shares(t.size)} ` +
+        `@ ${fmt.cents(t.price)}c ($${fmt.usd(t.usdSize)}) | ${t.slug} : ${t.outcome} [${t.source}]${lagNote(t)}`
+    );
+}
+
+function skipCopy(t, reason) {
+    const detail = t
+        ? `${fmt.targetTag(t)} ${shortAddr(t.target)} ${t.side} ${fmt.shares(t.size)} @ ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${t.slug} : ${t.outcome}`
+        : "";
+    log.skip(reason, detail);
+}
+
+function onTargetTrade(t) {
+    const sizing = cfg.sizingFor(t.target);
+    t.n = sizing?.index;
+    if (cfg.fixed) {
+        t.copyLabel = `$${fmt.usd(cfg.fixedAmount)}`;
+    } else if (sizing) {
+        const p = sizing.percentFor(t.usdSize);
+        t.copyPct = sizing.finalPercent !== 100 ? p * (sizing.finalPercent / 100) : p;
+    }
+
+    // RTDS/poll fire after the target tx is already in a block. Copying then
+    // lands 2–3 Polygon blocks later and pays the moved book (24c target → 87c).
+    // Same-block copies only happen from PolyNode pending (mempool).
+    // PEAK_ENABLE=true still copies those late confirmed fills.
+    if (
+        t.side === "BUY" &&
+        cfg.polynodeKey &&
+        !cfg.peakEnable &&
+        t.source !== "polynode-pending"
+    ) {
+        skipCopy(t, `late feed [${t.source}] — PEAK_ENABLE=false, PolyNode pending only`);
+        book.onTargetTrade(t);
+        return;
+    }
+
+    executor.warm(t.asset, t.conditionId);
+
+    if (t.side === "BUY") {
+        enqueueLane(t.target, t.asset, () => copyBuy(t), true);
+        book.onTargetTrade(t);
+    } else {
+        const shareFraction = book.targetSellFraction(t);
+        book.onTargetTrade(t);
+        enqueueLane(t.target, t.asset, () => copySell(t, shareFraction));
+    }
+}
+
+async function isMarketTradeable(t) {
+    if (!t.conditionId || !executor.client) return true;
+    try {
+        const m = await executor.client.getMarket(t.conditionId);
+        if (m?.closed || m?.archived) {
+            skipCopy(t, "market already closed");
+            return false;
+        }
+        if (Array.isArray(m?.tokens) && m.tokens.some((tk) => tk.winner)) {
+            skipCopy(t, "market already resolved");
+            return false;
+        }
+    } catch { /* if lookup fails, let the order attempt proceed */ }
+    return true;
+}
+
+async function copyBuy(t) {
+    const isSmall = t.usdSize < cfg.minTargetBuyUsd;
+    if (isSmall && !cfg.copySmallBuys) {
+        skipCopy(t, `target size $${fmt.usd(t.usdSize)} below $${cfg.minTargetBuyUsd} minimum`);
+        return;
+    }
+    const sizing = cfg.sizingFor(t.target);
+    const minSharePrice = sizing.minSharePrice ?? 0;
+    const maxSharePrice = sizing.maxSharePrice ?? 1;
+    if (t.price < minSharePrice || t.price > maxSharePrice) {
+        skipCopy(t, `price ${fmt.cents(t.price)}c outside [${fmt.cents(minSharePrice)}c, ${fmt.cents(maxSharePrice)}c]`);
+        return;
+    }
+
+    // if (!cfg.fixed) {
+    //     const last = lastBuyAt.get(t.asset) || 0;
+    //     if (Date.now() - last < cfg.buyCooldownMs) {
+    //         log.info(`Skip buy: cooldown (another fill of the same target order)`);
+    //         return;
+    //     }
+    // }
+
+    if (t.source === "poll" && !(await isMarketTradeable(t))) return;
+
+    lastBuyAt.set(t.asset, Date.now());
+
+    let usd;
+    if (cfg.fixed) {
+        usd = cfg.fixedAmount;
+    } else {
+        const percent = sizing.percentFor(t.usdSize);
+        usd = t.usdSize * (percent / 100) * (sizing.finalPercent / 100);
+        if (usd > cfg.maxPositionUsd) usd = cfg.maxPositionUsd;
+        if (usd < cfg.minPositionUsd || isSmall) usd = cfg.minPositionUsd;
+    }
+
+    const committed = book.committedUsd(t.asset);
+    const taken = book.takeBuyUsd(t.asset, usd, cfg.maxPositionUsd, cfg.minPositionUsd);
+    if (!(taken > 0)) {
+        skipCopy(t, `position already $${fmt.usd(committed)} / max $${fmt.usd(cfg.maxPositionUsd)}`);
+        return;
+    }
+    usd = taken;
+    fillSeen.markCopied(t);
+    const worstPrice = Math.min(0.999, maxSharePrice, t.price + cfg.maxSlippageCents / 100);
+    let copyNote;
+    if (cfg.fixed) {
+        copyNote =
+            `Copying fixed $${fmt.usd(usd)} from ${shortAddr(t.target)} ` +
+            `(target was $${fmt.usd(t.usdSize)}) | FAK <= ${fmt.cents(worstPrice)}c`;
+    } else {
+        const percent = sizing.percentFor(t.usdSize);
+        const finalNote = sizing.finalPercent !== 100 ? ` x final ${sizing.finalPercent}%` : "";
+        const bumpNote = isSmall ? ` (bumped from $${fmt.usd(t.usdSize)} dust)` : "";
+        const capNote = committed > 0 ? ` (room $${fmt.usd(cfg.maxPositionUsd - committed)})` : "";
+        copyNote =
+            `Copying ${shortAddr(t.target)} ${percent}%${finalNote} of $${fmt.usd(t.usdSize)} ` +
+            `-> $${fmt.usd(usd)}${bumpNote}${capNote} | FAK <= ${fmt.cents(worstPrice)}c`;
+    }
+    let fill;
+    try {
+        t.orderAt = Date.now();
+        fill = await executor.buy(t.asset, usd, worstPrice, t.price);
+    } catch (e) {
+        book.releaseBuyUsd(t.asset, usd);
+        log.info(targetLine(t));
+        log.info(`${copyNote}${lagNote(t)}`);
+        throw e;
+    }
+    if (!fill) {
+        book.releaseBuyUsd(t.asset, usd);
+        setImmediate(() => {
+            log.info(targetLine(t));
+            log.info(`${copyNote}${lagNote(t)}`);
+            skipCopy(t, executor.lastOrderNote || "buy did not fill");
+        });
+        return;
+    }
+    book.releaseBuyUsd(t.asset, usd);
+    if (fill.tentative) {
+        setImmediate(() => finalizeTentative("BUY", t, fill, copyNote));
+        return;
+    }
+    t.filledAt = fill.repliedAt || Date.now();
+    const rec = book.recordBuy(t, fill.shares, fill.usd, fill.priceAvg);
+    if (cfg.fixed) book.noteCopiedTargetBuy(t.target, t.asset, t.usdSize);
+    // Logs + Telegram + fill confirm never sit on the next FAK.
+    setImmediate(() => reportCopy("BUY", t, fill, rec, copyNote));
+}
+
+async function copySell(t, shareFraction) {
+    const pos = book.position(t.asset);
+    if (!pos || pos.shares <= 0) {
+        skipCopy(t, "no open position to sell");
+        return;
+    }
+
+    let fraction;
+    if (cfg.fixed) {
+        fraction = book.fixedSellFraction(t);
+    } else if (cfg.sellMode === "full") {
+        fraction = 1;
+    } else {
+        fraction = shareFraction;
+    }
+
+    const shares = book.takeSellShares(t.target, t.asset, fraction);
+    if (shares <= 0) {
+        skipCopy(t, book.sharesToSell(t.target, t.asset, 1) <= 0
+            ? "no copied shares from this target"
+            : "sell sized to 0 shares");
+        return;
+    }
+    const mirrored = cfg.fixed ? book.copiedTargetUsd(t.target, t.asset) : 0;
+    const worstPrice = Math.max(0.001, t.price - cfg.maxSlippageCents / 100);
+    let fill;
+    try {
+        t.orderAt = Date.now();
+        fill = await executor.sell(t.asset, shares, worstPrice, t.price);
+    } catch (e) {
+        book.releaseReserved(t.asset, shares);
+        log.info(targetLine(t));
+        throw e;
+    }
+    if (!fill) {
+        book.releaseReserved(t.asset, shares);
+        setImmediate(() => {
+            log.info(targetLine(t));
+            skipCopy(t, executor.lastOrderNote || "sell did not fill");
+        });
+        return;
+    }
+    if (fill.tentative) {
+        book.releaseReserved(t.asset, shares);
+        setImmediate(() => finalizeTentative("SELL", t, fill, null));
+        return;
+    }
+    if (fill.shares < shares) book.releaseReserved(t.asset, shares - fill.shares);
+    t.filledAt = fill.repliedAt || Date.now();
+    const rec = book.recordSell(t.asset, fill.shares, fill.usd, fill.priceAvg, t);
+    if (cfg.fixed) book.applyCopiedTargetSell(t.target, t.asset, t.usdSize);
+    const sellNote =
+        `Selling ${fmt.shares(shares)} / ${fmt.shares(pos.shares)} shares ` +
+        `from ${shortAddr(t.target)} ` +
+        `(${(fraction * 100).toFixed(1)}%` +
+        (cfg.fixed ? ` of pos; target sold $${fmt.usd(t.usdSize)} / mirrored $${fmt.usd(mirrored)}` : "") +
+        `) | ${t.slug} : ${t.outcome}`;
+    setImmediate(() => reportCopy("SELL", t, fill, rec, sellNote));
+}
+
+function reportCopy(side, t, fill, rec, copyNote) {
+    log.info(targetLine(t));
+    if (copyNote) log.info(`${copyNote}${lagNote(t)}`);
+    if (t.rxAt) {
+        const done = t.filledAt || Date.now();
+        log.info(
+            `timing parse=${t.detectedAt - t.rxAt}ms ` +
+            `detect→order=${(t.orderAt || done) - t.rxAt}ms ` +
+            `sign=${fill?.signMs ?? "?"}ms ` +
+            `post=${fill?.postMs ?? "?"}ms ` +
+            `roundtrip=${done - (t.orderAt || done)}ms ` +
+            `total=${done - t.rxAt}ms | ${t.slug} : ${t.outcome}`
+        );
+    }
+    if (fill) {
+        log.info(`Fill ${side} order ${fill.orderID || ""}: ${fmt.shares(fill.shares)} shares / $${fmt.usd(fill.usd)} (status ${fill.status || "matched"})`);
+    }
+    if (side === "BUY") {
+        telegram.filled({
+            t,
+            fill,
+            pos: rec.pos,
+            prepare: () => confirmThenAlert("BUY", t, fill, rec),
+        });
+        executor.priceFeed?.watch(t.asset);
+    } else if (rec) {
+        telegram.closed({
+            t,
+            fill,
+            pos: rec.pos,
+            pnl: rec.pnl,
+            totalPnl: book.realizedPnl,
+            remaining: rec.remaining,
+            basisUsd: rec.basisUsd,
+            prepare: () => confirmThenAlert("SELL", t, fill, rec),
+        });
+    }
+}
+
+async function finalizeTentative(side, t, fill, copyNote) {
+    const confirmed = await executor.confirmFill(fill, side);
+    if (!confirmed?.confirmed || !(confirmed.shares > 0)) {
+        log.info(targetLine(t));
+        if (copyNote) log.info(`${copyNote}${lagNote(t)}`);
+        skipCopy(t, `delayed FAK never matched (${fill.orderID || "no id"})`);
+        return { skipAlert: true };
+    }
+    const done = { ...confirmed, status: "matched", confirmed: true, tentative: false };
+    t.filledAt = (done.repliedAt && done.repliedAt >= (t.orderAt || 0))
+        ? done.repliedAt
+        : (done.filledAt && done.filledAt >= (t.orderAt || 0) ? done.filledAt : Date.now());
+    if (side === "BUY") {
+        const rec = book.recordBuy(t, done.shares, done.usd, done.priceAvg);
+        if (cfg.fixed) book.noteCopiedTargetBuy(t.target, t.asset, t.usdSize);
+        reportCopy("BUY", t, done, rec, copyNote);
+        return;
+    }
+    const rec = book.recordSell(t.asset, done.shares, done.usd, done.priceAvg, t);
+    if (cfg.fixed) book.applyCopiedTargetSell(t.target, t.asset, t.usdSize);
+    reportCopy("SELL", t, done, rec, copyNote);
+}
+
+async function confirmThenAlert(side, t, fill, rec) {
+    const confirmed = await executor.confirmFill(fill, side);
+    let pos = rec.pos;
+    if (
+        confirmed?.confirmed &&
+        side === "BUY" &&
+        (Math.abs((confirmed.shares || 0) - fill.shares) > 1e-6 ||
+            Math.abs((confirmed.usd || 0) - fill.usd) > 1e-6)
+    ) {
+        const adjusted = book.adjustBuy(t.asset, t.target, fill.shares, fill.usd, confirmed.shares, confirmed.usd);
+        if (adjusted) pos = adjusted;
+        log.info(
+            `Confirmed ${side} ${fill.orderID || ""}: ${fmt.shares(confirmed.shares)} shares / $${fmt.usd(confirmed.usd)} ` +
+            `@ ${fmt.cents(confirmed.priceAvg)}c (was ${fmt.cents(fill.priceAvg)}c placeholder)`
+        );
+    }
+    return {
+        t,
+        fill: confirmed || fill,
+        pos,
+        pnl: rec.pnl,
+        totalPnl: book.realizedPnl,
+        remaining: rec.remaining,
+        basisUsd: rec.basisUsd,
+    };
+}
+
+/** Instant settle from market WS `market_resolved` events. */
+function onMarketResolved(tokenId, price) {
+    if (settling.has(tokenId)) return;
+    const pos = book.position(tokenId);
+    if (!pos || pos.shares <= 0) return;
+    settling.add(tokenId);
+    waitAssetLanes(tokenId)
+        .then(() => enqueueLane("", tokenId, async () => {
+            try {
+                const p = book.position(tokenId);
+                if (!p || p.shares <= 0) return;
+                const shares = p.shares;
+                log.info(`Market resolved → close ${p.slug} : ${p.outcome} @ ${fmt.cents(price)}c`);
+                const rec = book.recordSell(tokenId, shares, shares * price, price);
+                if (rec) {
+                    telegram.redeemed({
+                        t: { slug: p.slug, eventSlug: p.eventSlug, outcome: p.outcome, title: p.title },
+                        fill: { shares, usd: shares * price, priceAvg: price },
+                        pos: rec.pos,
+                        pnl: rec.pnl,
+                        totalPnl: book.realizedPnl,
+                        remaining: rec.remaining,
+                        basisUsd: rec.basisUsd,
+                    });
+                }
+            } finally {
+                settling.delete(tokenId);
+            }
+        }))
+        .catch((e) => {
+            settling.delete(tokenId);
+            log.error(`Settle ${tokenId.slice(0, 10)}.. ${e.stack || e.message}`);
+        });
+}
+
+// REST fallback for resolutions the WS misses.
+async function checkResolutions() {
+    for (const pos of book.openPositions()) {
+        if (!pos.conditionId || settling.has(pos.tokenId)) continue;
+        try {
+            const m = await executor.client.getMarket(pos.conditionId);
+            if (!m?.closed || !Array.isArray(m.tokens)) continue;
+            if (!m.tokens.some((tk) => tk.winner)) continue;
+            const mine = m.tokens.find((tk) => tk.token_id === pos.tokenId);
+            if (!mine) continue;
+            onMarketResolved(pos.tokenId, mine.winner ? 1 : 0);
+        } catch { /* retry next cycle */ }
+    }
+}
+
+async function seedOneTarget(addr) {
+    const url = `${cfg.dataApiHost}/positions?user=${addr}&limit=500&sizeThreshold=0.1`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rows = await res.json();
+    let n = 0;
+    for (const r of rows) {
+        if (r.asset && Number(r.size) > 0) {
+            book._setNested(book.targetShares, addr, r.asset, Number(r.size));
+            // Prime metadata + book stream now, so a copy of this market
+            // later is sign+POST with no REST round-trip in the way.
+            executor.warm(r.asset, r.conditionId);
+            n++;
+        }
+    }
+    return n;
+}
+
+async function seedTargetPositions() {
+    const counts = await Promise.all(cfg.targetAddresses.map(async (addr) => {
+        try {
+            const n = await seedOneTarget(addr);
+            log.info(`Seeded ${n} position(s) from ${shortAddr(addr)} for proportional sell tracking`);
+            return n;
+        } catch (e) {
+            log.warn(`Could not seed ${shortAddr(addr)} (${e.message}); proportional sells fall back to full close`);
+            return 0;
+        }
+    }));
+    if (counts.some((n) => n > 0)) book._save();
+}
+
+async function main() {
+    log.info("======================================================");
+    log.info(`Polymarket copy bot starting | ${cfg.targets.length} target(s)`);
+    for (const t of cfg.targets) {
+        const sizing = cfg.fixed
+            ? `fixed $${cfg.fixedAmount} per buy`
+            : `${t.describe()} | position $${cfg.minPositionUsd}-$${cfg.maxPositionUsd}`;
+        log.info(`  target ${t.index} ${t.address} | ${sizing} | price ${fmt.cents(t.minSharePrice)}c-${fmt.cents(t.maxSharePrice)}c`);
+    }
+    let sellMode = cfg.sellMode;
+    if (cfg.fixed) sellMode = "proportional to mirrored target buy USD";
+    log.info(`slippage ${cfg.maxSlippageCents}c | sell mode ${sellMode}`);
+    log.info(
+        cfg.passiveMode
+            ? `execution PATIENT | never worse than the target's fill price | work resting order ${cfg.passiveWaitMs}ms | fallback ${cfg.passiveFallback}`
+            : `execution FAST | FAK on PolyNode pending only | limit = target price + ${cfg.maxSlippageCents}c`
+    );
+    if (cfg.maxSlippageCents >= 25) {
+        log.warn(
+            `MAX_SLIPPAGE_CENTS=${cfg.maxSlippageCents} means the aggressive path has effectively NO price ` +
+            `protection (buy up to 99.9c, sell down to 0.1c). Passive mode ignores it, but it still bounds ` +
+            `the PASSIVE_FALLBACK=${cfg.passiveFallback} path.`
+        );
+    }
+    if (cfg.dryRun) log.warn("DRY_RUN is ON - no real orders will be placed. Set DRY_RUN=false in .env to go live.");
+    if (telegram.enabled) {
+        log.info(`Telegram alerts on | ${cfg.telegramChatIds.length} chat(s)`);
+    } else {
+        log.warn("Telegram alerts off — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable");
+    }
+
+    await executor.init();
+
+    // Our own order/trade events, for instant passive-fill detection.
+    const users = new UserFeed(log, executor.creds);
+    executor.setUserFeed(users);
+    if (!cfg.dryRun) users.start();
+
+    const prices = new PriceFeed(log, onMarketResolved);
+    executor.setPriceFeed(prices);
+    prices.start();
+
+    // Re-watch any restored open positions so we get live BBO + resolution.
+    for (const pos of book.openPositions()) {
+        prices.watch(pos.tokenId);
+        executor.warm(pos.tokenId, pos.conditionId);
+    }
+
+    await seedTargetPositions();
+
+    const polynode = new PolyNodeWatcher(cfg, log, onTargetTrade, fillSeen);
+    let watcher = null;
+    if (polynode.start()) {
+        log.info(
+            cfg.peakEnable
+                ? "Target feed: PolyNode only (pending same-block; PEAK_ENABLE=true also copies confirmed PolyNode fills). RTDS off"
+                : "Target feed: PolyNode pending only (same-block). RTDS off. PEAK_ENABLE=false skips already-blocked txs"
+        );
+    } else {
+        log.warn("No POLYNODE_KEY set - falling back to the Polymarket activity socket only");
+        watcher = new TargetWatcher(cfg, log, onTargetTrade, fillSeen);
+        watcher.start();
+    }
+    setInterval(() => checkResolutions().catch(() => {}), 60_000);
+    log.info(`Watching ${cfg.targets.length} target(s)... (Ctrl+C to stop)`);
+
+    const shutdown = () => {
+        log.info("Shutting down");
+        watcher?.stop();
+        polynode.stop();
+        executor.stop();
+        // Never leave a passive order resting in the book after we exit.
+        executor.cancelOpen()
+            .catch((e) => log.warn(`Cancel on shutdown failed: ${e.message}`))
+            .finally(() => {
+                prices.stop();
+                users.stop();
+                book.flush();
+                setTimeout(() => process.exit(0), 300);
+            });
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+}
+
+main().catch((e) => {
+    log.error(e.stack || e.message);
+    process.exit(1);
+});

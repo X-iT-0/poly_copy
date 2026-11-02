@@ -1,0 +1,32 @@
+{
+  "name": "poly-coopy",
+  "version": "1.0.0",
+  "description": "Polymarket copy-trading bot: mirrors a target wallet's buys/sells with fast FAK market orders",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "prebuild": "npm run clean",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node --env-file=.env src/index.js",
+    "dry": "node --env-file=.env --env-file=.env.dry src/index.js",
+    "start:dist": "node --env-file=.env dist/src/index.js",
+    "dry:dist": "node --env-file=.env --env-file=.env.dry dist/src/index.js",
+    "listen": "node --env-file=.env tools/listen.js",
+    "diag": "node --env-file=.env tools/diag.js"
+  },
+  "dependencies": {
+    "@polymarket/clob-client-v2": "^1.1.0",
+    "viem": "^2.46.3",
+    "ws": "^8.18.0",
+    "undici": "^7.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "typescript": "^7.0.2"
+  }
+}
