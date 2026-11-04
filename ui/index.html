@@ -93,6 +93,19 @@ label.f em { font-style: normal; font-size: 11px; opacity: .8; }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(760px, 94vw); }
 dialog::backdrop { background: rgba(0,0,0,.55); }
 dialog h2 { margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--line); font-size: 16px; }
+.st { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 4px; border: 1px solid currentColor; }
+.st-filled { color: var(--up); } .st-partial { color: var(--warn); } .st-pending { color: var(--accent); }
+.st-failed { color: var(--down); } .st-skipped { color: var(--muted); }
+tr.exec { cursor: pointer; }
+tr.exec:hover td { background: var(--panel2); }
+.xstats { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 10px 16px; font-size: 13px; border-bottom: 1px solid var(--line); }
+.cmp { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px 28px; padding: 8px 0; white-space: normal; }
+.cmp h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+.kvl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; font-size: 12.5px; }
+table.ladder { width: auto; margin: 6px 0; }
+table.ladder td { padding: 1px 10px; font-size: 12px; border: 0; }
+table.ladder .a { color: var(--down); } table.ladder .b { color: var(--up); }
+table.ladder tr.in td { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .toast { position: fixed; bottom: 18px; right: 18px; background: var(--panel2); border: 1px solid var(--line);
   padding: 10px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
 .toast.show { opacity: 1; }
@@ -121,7 +134,8 @@ dialog h2 { margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--line);
   <section class="detail" id="detail" hidden>
     <div class="detail-head" id="dHead"></div>
     <div class="tabs" id="tabs">
-      <button class="tab on" data-tab="copies">Copies</button>
+      <button class="tab on" data-tab="execs" title="Each target fill next to the copy made from it">Executions</button>
+      <button class="tab" data-tab="copies">Copies</button>
       <button class="tab" data-tab="open">Open positions</button>
       <button class="tab" data-tab="activity">Activity</button>
       <button class="tab" data-tab="settings">Settings</button>
@@ -149,6 +163,26 @@ const cls = (x) => x > 0.005 ? "up" : x < -0.005 ? "down" : "";
 const short = (a) => a ? a.slice(0, 6) + "…" + a.slice(-4) : "";
 const time = (ms) => ms ? new Date(ms).toLocaleTimeString(undefined, { hour12: false }) + "." + String(ms % 1000).padStart(3, "0") : "—";
 const dateTime = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "—";
+const trunc = (s, n) => s && s.length > n ? s.slice(0, n - 1) + "…" : s;
+const rel = (ms, base) => ms && base ? (ms >= base ? "+" : "") + Math.round(ms - base) + " ms" : "—";
+const signed = (x, f) => x == null || !isFinite(x) ? "—" : (x >= 0 ? "+" : "") + f(x);
+const feeTxt = (x) => x == null || !isFinite(x) ? "—" : x > 0 && x < 0.01 ? "$" + x.toFixed(5) : usd(x);
+// Short fee tag for a copy's fill: buys pay in shares, sells in USDC.
+const feeOf = (c) => !c.fee || c.fee.mode === "off" ? ""
+  : c.fee.error ? ` · <span class="down" title="Fee schedule unavailable: ${esc(c.fee.error)}">fee ?</span>`
+  : ` · <span class="muted">fee ${feeTxt(c.fee.usd)}</span>`;
+function feeLine(x) {
+  const c = x.copy, f = c.fee;
+  if (!f) return "—";
+  if (f.mode === "off") return "off for this wallet";
+  if (f.error) return `schedule unavailable (${esc(f.error)}), none charged`;
+  if (!(f.usd > 0)) return "none (fee-free market)";
+  const rate = `rate ${f.rate}${f.exponent && f.exponent !== 1 ? ", exp " + f.exponent : ""}`;
+  return x.side === "BUY"
+    ? `${feeTxt(f.usd)} = ${sh(f.shares)} sh kept by the exchange (${rate}) · you hold ${sh(c.shares - f.shares)} sh`
+    : `${feeTxt(f.usd)} out of the proceeds (${rate}) · you receive ${usd(c.usd - f.usd)}`;
+}
+const slipTxt = (c) => c == null ? "—" : (c >= 0 ? "+" : "") + c.toFixed(2) + "¢";
 const dur = (ms) => { if (ms == null || ms < 0) return "—"; const s = Math.round(ms / 1000); if (s < 60) return s + "s"; const m = Math.floor(s / 60); if (m < 60) return m + "m " + (s % 60) + "s"; return Math.floor(m / 60) + "h " + (m % 60) + "m"; };
 
 const FIELDS = [
@@ -166,15 +200,16 @@ const FIELDS = [
   ["priceMin", "Min share price", "number", "0 – 1", "0.01"],
   ["priceMax", "Max share price", "number", "0 – 1", "0.01"],
   ["sellMode", "Sell mode", "select", "", null, [["proportional", "Proportional to target"], ["full", "Close fully on any sell"]]],
-  ["feeBps", "Taker fee (bps)", "number", "Charged on each fill's notional", "1"],
+  ["feeMode", "Fees", "select", "Polymarket: shares × rate × p × (1−p), rate per market", null,
+    [["polymarket", "Polymarket taker fee"], ["off", "No fees"]]],
 ];
 const DEFAULTS = { name: "", address: "", capital: 20000, delayMs: 0, sizeMode: "percent", copyPercent: 100, fixedUsd: 10,
-  minTradeUsd: 1, maxTradeUsd: 0, maxPositionUsd: 0, maxSlippageCents: 2, priceMin: 0, priceMax: 1, sellMode: "proportional", feeBps: 0 };
+  minTradeUsd: 1, maxTradeUsd: 0, maxPositionUsd: 0, maxSlippageCents: 2, priceMin: 0, priceMax: 1, sellMode: "proportional", feeMode: "polymarket" };
 
 let state = { wallets: [], status: null };
 let detail = null;
 let selected = localGet("sel");
-let tab = localGet("tab") || "copies";
+let tab = localGet("tab") || "execs";
 const expanded = new Set();
 let ws;
 
@@ -245,6 +280,8 @@ function renderCards() {
   el.innerHTML = state.wallets.map((w) => {
     const s = w.settings;
     const pend = w.pending.length ? `<span class="pill" title="Copies waiting out the delay">${w.pending.length} waiting</span>` : "";
+    const xs = w.execStats;
+    const fills = xs && xs.total ? `<span class="pill" title="Copies filled (incl. partial) of target fills seen · size-weighted slippage">${xs.filled + xs.partial}/${xs.total - xs.pending} filled · ${slipTxt(xs.avgSlipCents)}</span>` : "";
     return `<div class="card ${w.id === selected ? "sel" : ""}" data-id="${w.id}">
       <div class="top">
         <div><h3>${esc(s.name)}</h3><span class="addr mono muted">${short(s.address)}</span></div>
@@ -264,6 +301,7 @@ function renderCards() {
         <button class="btn sm" data-act="${w.running ? "pause" : "start"}" data-id="${w.id}">${w.running ? "Pause" : "Start"}</button>
         <span class="pill">delay ${s.delayMs} ms</span>
         <span class="pill">${s.sizeMode === "fixed" ? usd(s.fixedUsd) : s.copyPercent + "%"}</span>
+        ${fills}
         ${pend}
       </div>
     </div>`;
@@ -304,26 +342,137 @@ function renderDetail() {
   }
   pane.dataset.for = tab;
   if (!detail) { pane.innerHTML = `<p class="muted" style="padding:16px">Loading…</p>`; return; }
-  if (tab === "copies") pane.innerHTML = copiesTable(detail);
+  if (tab === "execs") pane.innerHTML = execTable(detail);
+  else if (tab === "copies") pane.innerHTML = copiesTable(detail);
   else if (tab === "open") pane.innerHTML = openTable(detail);
   else pane.innerHTML = eventsList(detail);
 }
 
+const ST = { filled: "FILLED", partial: "PARTIAL", pending: "PENDING", failed: "FAILED", skipped: "SKIPPED" };
+const stTag = (s) => `<span class="st st-${s}">${ST[s] || esc(s)}</span>`;
+function slipOf(x) {
+  const p = x.copy.priceAvg;
+  if (p == null || !(x.copy.shares > 0)) return null;
+  return (x.side === "BUY" ? p - x.target.price : x.target.price - p) * 100;
+}
+
+function execTable(d) {
+  const xs = d.execs || [];
+  const s = d.execStats || d.stats;
+  const head = s && s.total ? `<div class="xstats mono">
+    <span><span class="st st-filled">FILLED</span> ${s.filled}</span>
+    <span><span class="st st-partial">PARTIAL</span> ${s.partial}</span>
+    <span><span class="st st-failed">FAILED</span> ${s.failed}</span>
+    <span><span class="st st-skipped">SKIPPED</span> ${s.skipped}</span>
+    ${s.pending ? `<span><span class="st st-pending">PENDING</span> ${s.pending}</span>` : ""}
+    <span class="muted">|</span>
+    <span title="Size-weighted over filled copies; positive = worse than the target">avg slippage <b>${slipTxt(s.avgSlipCents)}</b></span>
+    <span>avg lag <b>${s.avgLagMs == null ? "—" : Math.round(s.avgLagMs) + " ms"}</b></span>
+  </div>` : "";
+  if (!xs.length) return head + `<p class="muted" style="padding:16px">No executions yet. Each target fill shows up here next to the copy made from it, with the real order book on both sides.</p>`;
+  const rows = xs.map((x) => {
+    const t = x.target, c = x.copy;
+    const buy = x.side === "BUY";
+    const cmp = buy ? "≤" : "≥";
+    const best = (b) => cents(buy ? b.bestAsk : b.bestBid);
+    const slip = slipOf(x);
+    const fillPct = buy ? (c.wantUsd ? (c.usd / c.wantUsd) * 100 : null) : (c.wantShares ? (c.shares / c.wantShares) * 100 : null);
+    const lag = c.at && t.rxAt && c.shares > 0 ? c.at - t.rxAt : null;
+    const tBook = t.book ? `${best(t.book)} · ${sh(t.book.within.shares)} sh ${cmp}${cents(t.price)}` : t.bookErr ? `<span class="down">error</span>` : "…";
+    const cBook = c.book ? `${best(c.book)} · ${sh(c.book.within.shares)} sh ${cmp}${cents(c.limit)}` : c.bookErr ? `<span class="down">error</span>` : c.orderAt ? "…" : "—";
+    const got = c.shares > 0
+      ? `${cents(c.priceAvg)} · ${sh(c.shares)} sh · ${usd(c.usd)}${feeOf(c)}`
+      : `<span class="muted" title="${esc(c.reason || "")}">${esc(trunc(c.reason, 38) || "—")}</span>`;
+    return `<tr class="exec" data-exec="${x.id}">
+      <td class="mono">${time(t.rxAt)}</td>
+      <td><b class="${buy ? "" : "up"}">${x.side}</b></td>
+      <td><span class="mkt" title="${esc(x.title || x.slug)}">${esc(x.slug)}</span> <b>${esc(x.outcome)}</b></td>
+      <td class="mono r">${cents(t.price)} · ${sh(t.shares)} sh · ${usd(t.usd)}</td>
+      <td class="mono r">${tBook}</td>
+      <td>${stTag(c.status)}</td>
+      <td class="mono r">${got}</td>
+      <td class="mono r">${cBook}</td>
+      <td class="mono r ${slip > 0.05 ? "down" : slip < -0.05 ? "up" : "muted"}">${slip == null ? "—" : signed(slip, (v) => v.toFixed(1) + "¢")}</td>
+      <td class="mono r">${fillPct == null ? "—" : Math.round(fillPct) + "%"}</td>
+      <td class="mono r">${lag == null ? "—" : lag + " ms"}</td>
+    </tr>${expanded.has("x:" + x.id) ? execDetail(x) : ""}`;
+  }).join("");
+  return head + `<table><thead><tr>
+    <th>Detected</th><th>Side</th><th>Market</th>
+    <th class="r" title="The target's own fill from the feed">Target fill</th>
+    <th class="r" title="Book fetched when the fill was detected: best price and size left at the target's price or better">Target-time book</th>
+    <th>My copy</th>
+    <th class="r" title="What our copy really got">My fill</th>
+    <th class="r" title="Book our copy executed against: best price and size inside our limit">My-time book</th>
+    <th class="r" title="Per share, positive = worse than the target">Slip</th>
+    <th class="r" title="Share of the wanted size that filled">Fill</th>
+    <th class="r" title="Fill time minus detection time">Lag</th>
+  </tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function bookBlock(b, err, side, base, label, title) {
+  if (!b) return `<p class="muted" style="font-size:12px">${err ? "Book fetch failed: " + esc(err) : "No book snapshot."}</p>`;
+  const hit = (p) => side === "BUY" ? p <= b.limit + 1e-9 : p >= b.limit - 1e-9;
+  const row = (cl, p, s, on) => `<tr class="${on ? "in" : ""}"><td class="${cl} mono r">${cents(p)}</td><td class="mono r">${sh(s)}</td><td class="mono r muted">${usd(p * s)}</td></tr>`;
+  const asks = b.asks.slice().reverse().map(([p, s]) => row("a", p, s, side === "BUY" && hit(p))).join("");
+  const bids = b.bids.map(([p, s]) => row("b", p, s, side === "SELL" && hit(p))).join("");
+  const spread = b.bestAsk != null && b.bestBid != null
+    ? `<tr><td colspan="3" class="muted" style="text-align:center;font-size:11px">spread ${cents(b.bestAsk - b.bestBid)}</td></tr>` : "";
+  const rtt = b.requestedAt ? `, ${b.at - b.requestedAt} ms round trip` : "";
+  return `<div style="margin-top:10px">
+    <div class="muted" style="font-size:12px">${esc(title)}</div>
+    <div class="mono" style="font-size:12px">${b.serverAt ? "exchange time " + time(b.serverAt) + " · " : ""}received ${rel(b.at, base)} after detection${rtt}</div>
+    <table class="ladder"><tbody>${asks || `<tr><td class="muted">no asks</td></tr>`}${spread}${bids || `<tr><td class="muted">no bids</td></tr>`}</tbody></table>
+    <div class="mono" style="font-size:12px">${label}: <b>${sh(b.within.shares)} sh</b> · ${usd(b.within.usd)} on ${b.within.levels} level(s)</div>
+  </div>`;
+}
+
+function execDetail(x) {
+  const t = x.target, c = x.copy;
+  const cmp = x.side === "BUY" ? "≤" : "≥";
+  const slip = slipOf(x);
+  const tx = t.txHash ? `<a href="https://polygonscan.com/tx/${encodeURIComponent(t.txHash)}" target="_blank" rel="noopener">${short(t.txHash)}</a>` : "—";
+  const want = c.wantUsd != null ? usd(c.wantUsd) : c.wantShares != null ? sh(c.wantShares) + " sh" : "—";
+  const source = c.dryRun ? "walked the real order book (paper / dry run)"
+    : c.confirmed ? "exchange-confirmed trades" : c.orderAt ? "exchange order reply" : "—";
+  const target = `<div><h4>Target execution</h4><div class="kvl">
+      <span class="muted">Matched (exchange)</span><span class="mono">${t.matchAt ? time(t.matchAt) : "—"}</span>
+      <span class="muted">Detected by bot</span><span class="mono">${time(t.rxAt)} <span class="muted">${esc(t.source)}</span></span>
+      <span class="muted">Fill</span><span class="mono">${x.side} ${sh(t.shares)} sh @ ${cents(t.price)} = ${usd(t.usd)}</span>
+      <span class="muted">Transaction</span><span class="mono">${tx}</span>
+    </div>${bookBlock(t.book, t.bookErr, x.side, t.rxAt, `Left ${cmp} ${cents(t.price)}`,
+      "Real book fetched when we detected the fill. The target's own fill had already matched, so this is what was left after it.")}</div>`;
+  const mine = `<div><h4>My copy</h4><div class="kvl">
+      <span class="muted">Status</span><span>${stTag(c.status)} ${esc(c.reason || "")}</span>
+      <span class="muted">Order sent</span><span class="mono">${c.orderAt ? `${time(c.orderAt)} <span class="muted">${rel(c.orderAt, t.rxAt)} after detection</span>` : "—"}</span>
+      <span class="muted">Limit · wanted</span><span class="mono">${cents(c.limit)} · ${want}</span>
+      <span class="muted">Filled</span><span class="mono">${c.shares > 0 ? `${sh(c.shares)} sh @ ${cents(c.priceAvg)} = ${usd(c.usd)} <span class="muted">at ${time(c.at)}</span>` : "—"}</span>
+      <span class="muted">Levels taken</span><span class="mono">${c.walk?.length ? c.walk.map(([p, s]) => `${cents(p)} × ${sh(s)}`).join(", ") : "—"}</span>
+      <span class="muted">Taker fee</span><span class="mono">${c.shares > 0 ? feeLine(x) : "—"}</span>
+      <span class="muted">Source</span><span>${source}</span>
+    </div>${bookBlock(c.book, c.bookErr, x.side, t.rxAt, `Inside limit ${cmp} ${cents(c.limit)}`, "Real book our copy executed against.")}</div>`;
+  const diff = slip == null ? "" : `<div style="grid-column:1/-1;font-size:13px" class="mono">
+      Difference: <b class="${slip > 0.05 ? "down" : slip < -0.05 ? "up" : ""}">${signed(slip, (v) => v.toFixed(2) + "¢")}</b> per share
+      (${pct((slip / (t.price * 100)) * 100)}) · shares ${signed(c.shares - t.shares, sh)} · USD ${signed(c.usd - t.usd, (v) => usd(v))}
+      ${c.at && t.rxAt ? ` · filled ${rel(c.at, t.rxAt)} after detection` : ""}</div>`;
+  return `<tr class="legs"><td colspan="11"><div class="cmp">${target}${mine}${diff}</div></td></tr>`;
+}
+
 function copiesTable(d) {
   const pending = d.pending.map((p) => `<tr><td><span class="tag" style="color:var(--warn)">WAIT</span></td>
-    <td colspan="9"><span class="mkt">${esc(p.slug)} : ${esc(p.outcome)}</span> — ${p.side} at target ${cents(p.targetPrice)}, fires in ${Math.max(0, p.dueAt - state.now)} ms</td></tr>`).join("");
+    <td colspan="10"><span class="mkt">${esc(p.slug)} : ${esc(p.outcome)}</span> — ${p.side} at target ${cents(p.targetPrice)}, fires in ${Math.max(0, p.dueAt - state.now)} ms</td></tr>`).join("");
   if (!d.copies.length && !pending) return `<p class="muted" style="padding:16px">No copies yet. When the target trades, each copy appears here and is settled when the target exits or the market resolves.</p>`;
   const marks = new Map(d.open.map((o) => [o.copyId, o]));
+  const orders = buyOrdersByCopy(d);
   const rows = d.copies.map((c) => {
     const buys = c.legs.filter((l) => l.side === "BUY");
-    const firstT = buys[0]?.target;
-    const entry = c.boughtShares ? c.boughtUsd / c.boughtShares : null;
     const exit = c.soldShares ? c.soldUsd / c.soldShares : null;
-    const cost = c.boughtUsd + buys.reduce((a, l) => a + l.fee, 0);
+    // Buy fees are paid in shares, so the USDC cost is what was spent.
+    const cost = c.boughtUsd;
     const o = marks.get(c.id);
     const result = c.status === "open" ? c.realizedPnl + (o ? o.unrealized : 0) : c.realizedPnl;
     const avgLag = buys.length ? buys.reduce((a, l) => a + l.lagMs, 0) / buys.length : null;
-    const slip = entry != null && firstT ? (entry - firstT.price) * 100 : null;
+    const e = entrySides(c, orders.get(c.id), buys);
     let tag;
     if (c.status === "open") tag = `<span class="tag" style="color:var(--accent)">OPEN</span>`;
     else if (String(c.closeReason).startsWith("resolved")) tag = `<span class="tag ${cls(c.realizedPnl)}">${c.realizedPnl >= 0 ? "WON" : "LOST"}</span>`;
@@ -334,22 +483,94 @@ function copiesTable(d) {
       <td>${tag}</td>
       <td><span class="mkt" title="${esc(c.title || c.slug)}">${esc(c.slug)}</span> <b>${esc(c.outcome)}</b> ${link}</td>
       <td class="mono">${dateTime(c.openedAt)}</td>
-      <td class="mono r">${cents(firstT?.price)} → ${cents(entry)} <span class="${slip > 0.05 ? "down" : "muted"}">${slip == null ? "" : (slip >= 0 ? "+" : "") + slip.toFixed(1) + "¢"}</span></td>
+      <td class="mono">${e.target}</td>
+      <td class="mono">${e.ours}</td>
       <td class="mono r">${usd(cost)}</td>
       <td class="mono r">${c.status === "open" ? (o?.mark != null ? cents(o.mark) + " <span class=muted>bid</span>" : "—") : cents(exit)}</td>
       <td class="mono r">${avgLag == null ? "—" : Math.round(avgLag) + " ms"}</td>
       <td class="mono r"><b class="${cls(result)}">${pnl(result)}</b>${c.status === "open" ? " <span class=muted>unrl</span>" : ""}</td>
       <td class="mono r ${cls(result)}">${cost ? pct((result / cost) * 100) : "—"}</td>
       <td class="mono r">${dur((c.closedAt || state.now) - c.openedAt)}</td>
-    </tr>${open ? legsRow(c) : ""}`;
+    </tr>${open ? legsRow(c, orders.get(c.id)) : ""}`;
   }).join("");
-  return `<table><thead><tr><th>Status</th><th>Market</th><th>Opened</th><th class="r">Target → our entry</th><th class="r">Cost</th>
+  return `<table><thead><tr><th>Status</th><th>Market</th><th>Opened</th>
+    <th title="Target's average buy price, its order-book depth at the first buy, and its buy orders">Target entry</th>
+    <th title="Our average buy price vs the target, the book our first buy executed against, and our buy orders">Our entry</th><th class="r">Cost</th>
     <th class="r">Exit</th><th class="r">Lag</th><th class="r">Result</th><th class="r">ROI</th><th class="r">Held</th></tr></thead>
     <tbody>${pending}${rows}</tbody></table>`;
 }
 
-function legsRow(c) {
-  const rows = c.legs.map((l) => `<tr>
+// Execution records of BUYs per copy, oldest first. Only the most recent
+// executions are sent, so older copies fall back to their legs.
+function buyOrdersByCopy(d) {
+  const m = new Map();
+  for (const x of (d.execs || []).slice().reverse()) {
+    if (x.side !== "BUY" || !x.copyId) continue;
+    if (!m.has(x.copyId)) m.set(x.copyId, []);
+    m.get(x.copyId).push(x);
+  }
+  return m;
+}
+
+const avgPx = (rows) => {
+  const s = rows.reduce((a, [sh_]) => a + sh_, 0), u = rows.reduce((a, [, u_]) => a + u_, 0);
+  return { shares: s, usd: u, price: s > 0 ? u / s : null };
+};
+const bookLine = (b, side, px) => !b ? `<span class="muted" style="font-size:11.5px">book —</span>`
+  : `<span class="muted" style="font-size:11.5px">book ${cents(side === "BUY" ? b.bestAsk : b.bestBid)} ${side === "BUY" ? "ask" : "bid"} · ${sh(b.within.shares)} sh ${side === "BUY" ? "≤" : "≥"}${cents(px)}</span>`;
+
+/** Target and our entry cells: avg price · shares · buy orders, plus the real book at the first buy. */
+function entrySides(c, xs, buys) {
+  if (xs?.length) {
+    const t = avgPx(xs.map((x) => [x.target.shares, x.target.usd]));
+    const filled = xs.filter((x) => x.copy.shares > 0);
+    const o = avgPx(filled.map((x) => [x.copy.shares, x.copy.usd]));
+    // Slippage against the target buys we actually copied, not ones we missed.
+    const matched = avgPx(filled.map((x) => [x.target.shares, x.target.usd]));
+    const slip = o.price != null && matched.price != null ? (o.price - matched.price) * 100 : null;
+    const firstMine = filled[0] || xs[0];
+    return {
+      target: `${cents(t.price)} · ${sh(t.shares)} sh · ${xs.length} buy${xs.length > 1 ? "s" : ""}<br>${bookLine(xs[0].target.book, "BUY", xs[0].target.price)}`,
+      ours: `${cents(o.price)} <span class="${slip > 0.05 ? "down" : slip < -0.05 ? "up" : "muted"}">${slip == null ? "" : signed(slip, (v) => v.toFixed(1) + "¢")}</span>`
+        + ` · ${sh(o.shares)} sh · ${filled.length}/${xs.length} filled<br>${bookLine(firstMine.copy.book, "BUY", firstMine.copy.limit)}`,
+    };
+  }
+  // Older copies without execution records: legs only (no book snapshots).
+  const t = avgPx(buys.filter((l) => l.target).map((l) => [l.target.size, l.target.usd]));
+  const o = avgPx(buys.map((l) => [l.shares, l.usd]));
+  const slip = o.price != null && t.price != null ? (o.price - t.price) * 100 : null;
+  return {
+    target: `${cents(t.price)} · ${sh(t.shares)} sh · ${buys.length} buy${buys.length > 1 ? "s" : ""}<br>${bookLine(null)}`,
+    ours: `${cents(o.price)} <span class="${slip > 0.05 ? "down" : "muted"}">${slip == null ? "" : signed(slip, (v) => v.toFixed(1) + "¢")}</span> · ${sh(o.shares)} sh<br>${bookLine(null)}`,
+  };
+}
+
+/** One line per target buy order: its fill and book next to our copy order's. */
+function buyOrdersTable(xs) {
+  const rows = xs.map((x, i) => {
+    const t = x.target, c = x.copy, slip = slipOf(x);
+    return `<tr>
+      <td class="mono muted">${i + 1}</td>
+      <td class="mono">${time(t.rxAt)}</td>
+      <td class="mono r">${sh(t.shares)} sh @ ${cents(t.price)} · ${usd(t.usd)}</td>
+      <td class="mono r">${bookLine(t.book, "BUY", t.price)}</td>
+      <td>${stTag(c.status)}</td>
+      <td class="mono r">${c.shares > 0 ? `${sh(c.shares)} sh @ ${cents(c.priceAvg)} · ${usd(c.usd)}${feeOf(c)}` : `<span class="muted">${esc(trunc(c.reason, 40) || "—")}</span>`}</td>
+      <td class="mono">${c.walk?.length ? c.walk.map(([p, s]) => `${cents(p)}×${sh(s)}`).join(", ") : "—"}</td>
+      <td class="mono r">${bookLine(c.book, "BUY", c.limit)}</td>
+      <td class="mono r ${slip > 0.05 ? "down" : slip < -0.05 ? "up" : "muted"}">${slip == null ? "—" : signed(slip, (v) => v.toFixed(1) + "¢")}</td>
+      <td class="mono r">${c.at && t.rxAt && c.shares > 0 ? (c.at - t.rxAt) + " ms" : "—"}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="muted" style="font-size:12px;padding:6px 10px 0">Buy orders: target vs ours (book = real order book at that moment; click the Executions tab for full ladders)</div>
+    <table><thead><tr><th>#</th><th>Target time</th><th class="r">Target order</th><th class="r">Target book</th><th>Ours</th>
+    <th class="r">Our order</th><th>Levels taken</th><th class="r">Our book</th><th class="r">Slip</th><th class="r">Lag</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function legsRow(c, xs) {
+  // With execution records the buys get their own table; legs then cover exits.
+  const legs = xs?.length ? c.legs.filter((l) => l.side !== "BUY") : c.legs;
+  const rows = legs.map((l) => `<tr>
     <td><b class="${l.side === "BUY" ? "" : "up"}">${l.side}</b></td>
     <td class="mono">${l.target ? time(l.target.at) : "—"}</td>
     <td class="mono r">${l.target ? cents(l.target.price) + " · " + usd(l.target.usd) : "—"}</td>
@@ -358,10 +579,11 @@ function legsRow(c) {
     <td class="mono r">${l.side === "RESOLVE" ? "—" : cents(l.limit)}</td>
     <td class="mono r">${l.side === "RESOLVE" ? "—" : l.lagMs + " ms"}</td>
     <td class="mono r">${l.levels || "—"}</td>
-    <td>${l.partial ? `<span style="color:var(--warn)">partial</span>` : ""} ${l.fee ? `<span class="muted">fee ${usd(l.fee)}</span>` : ""}</td>
+    <td>${l.partial ? `<span style="color:var(--warn)">partial</span>` : ""} ${l.fee ? `<span class="muted">fee ${feeTxt(l.fee)}${l.feeShares ? ` (${sh(l.feeShares)} sh)` : ""}</span>` : ""}</td>
   </tr>`).join("");
-  return `<tr class="legs"><td colspan="10"><table><thead><tr><th>Leg</th><th>Target time</th><th class="r">Target fill</th><th>Our time</th>
-    <th class="r">Our fill</th><th class="r">Limit</th><th class="r">Lag</th><th class="r">Levels</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+  const legsTable = legs.length ? `<table><thead><tr><th>Leg</th><th>Target time</th><th class="r">Target fill</th><th>Our time</th>
+    <th class="r">Our fill</th><th class="r">Limit</th><th class="r">Lag</th><th class="r">Levels</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : "";
+  return `<tr class="legs"><td colspan="11">${xs?.length ? buyOrdersTable(xs) : ""}${legsTable}
     <div class="muted" style="font-size:12px;padding:4px 10px">${c.closeReason ? "Closed: " + esc(c.closeReason) + " · " : ""}realized ${pnl(c.realizedPnl)} · bought ${sh(c.boughtShares)} sh / ${usd(c.boughtUsd)} · sold ${sh(c.soldShares)} sh / ${usd(c.soldUsd)}</div></td></tr>`;
 }
 
@@ -426,6 +648,12 @@ document.addEventListener("click", async (e) => {
   if (card) return select(card.dataset.id === selected ? null : card.dataset.id);
   const t = e.target.closest(".tab");
   if (t) { tab = t.dataset.tab; localSet("tab", tab); $("#pane").dataset.for = ""; return renderDetail(); }
+  const xr = e.target.closest("tr.exec");
+  if (xr && !e.target.closest("a")) {
+    const id = "x:" + xr.dataset.exec;
+    expanded.has(id) ? expanded.delete(id) : expanded.add(id);
+    return renderDetail();
+  }
   const row = e.target.closest("tr.copy");
   if (row && !e.target.closest("a")) {
     const id = row.dataset.copy;

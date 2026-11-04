@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { fmt } from "./logger.js";
 import { DebouncedJsonStore } from "./persist.js";
 import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
+import { takerFee } from "./fees.js";
+import { MAX_EXECS, newExec, attachTargetBook, orderExec, settleExec, skipExec, execStats } from "./execlog.js";
 
 const EPS = 1e-6;
 const MAX_CLOSED_COPIES = 2_000; // per wallet; open copies are never trimmed
@@ -24,7 +26,7 @@ export const DEFAULT_SETTINGS = {
     priceMin: 0,
     priceMax: 1,
     sellMode: "proportional", // proportional | full
-    feeBps: 0,              // taker fee on notional, charged on every fill
+    feeMode: "polymarket",  // polymarket = each market's real taker fee schedule | off
 };
 
 function num(v, def) {
@@ -41,11 +43,13 @@ export function normalizeSettings(input, prev = DEFAULT_SETTINGS) {
     if (i.name !== undefined) s.name = String(i.name).trim().slice(0, 60);
     if (i.address !== undefined) s.address = String(i.address).trim().toLowerCase();
     for (const k of ["capital", "delayMs", "copyPercent", "fixedUsd", "minTradeUsd", "maxTradeUsd",
-        "maxPositionUsd", "maxSlippageCents", "priceMin", "priceMax", "feeBps"]) {
+        "maxPositionUsd", "maxSlippageCents", "priceMin", "priceMax"]) {
         if (i[k] !== undefined) s[k] = num(i[k], prev[k]);
     }
     if (i.sizeMode !== undefined) s.sizeMode = String(i.sizeMode).toLowerCase();
     if (i.sellMode !== undefined) s.sellMode = String(i.sellMode).toLowerCase();
+    if (i.feeMode !== undefined) s.feeMode = String(i.feeMode).toLowerCase();
+    delete /** @type {any} */ (s).feeBps; // replaced by feeMode
 
     if (!ADDRESS_RE.test(s.address)) throw new Error("address must be a 0x wallet address");
     if (!(s.capital >= 0)) throw new Error("capital must be >= 0");
@@ -59,7 +63,7 @@ export function normalizeSettings(input, prev = DEFAULT_SETTINGS) {
     if (!(s.maxPositionUsd >= 0)) throw new Error("max position must be >= 0");
     if (!(s.maxSlippageCents >= 0 && s.maxSlippageCents <= 99)) throw new Error("slippage must be 0-99 cents");
     if (!(s.priceMin >= 0 && s.priceMax <= 1 && s.priceMin < s.priceMax)) throw new Error("price band must satisfy 0 <= min < max <= 1");
-    if (!(s.feeBps >= 0 && s.feeBps <= 1000)) throw new Error("fee must be 0-1000 bps");
+    if (!["polymarket", "off"].includes(s.feeMode)) throw new Error("fees must be polymarket or off");
     if (!s.name) s.name = `${s.address.slice(0, 6)}…${s.address.slice(-4)}`;
     return s;
 }
@@ -90,6 +94,8 @@ export class SimEngine {
         this.targetShares = {};  // address -> asset -> shares the target holds
         this._touchedAt = new Map(); // address|asset -> last time a live fill moved it
         this.priceFeed = null;
+        this.bookTap = null;
+        this.feeSchedules = null;
         this._lanes = new Map(); // walletId|asset -> promise chain
         this._pending = new Map(); // walletId -> Map(key -> pending copy info)
         this._reservedCash = new Map(); // walletId -> USD held for in-flight buys
@@ -105,6 +111,34 @@ export class SimEngine {
         this.priceFeed = feed;
         for (const w of this.wallets.values()) {
             for (const asset of Object.keys(w.open)) feed.watch(asset);
+        }
+    }
+
+    /** Shared snapshots, so a 0 ms copy walks the same book the detection saw. */
+    setBookTap(tap) {
+        this.bookTap = tap;
+    }
+
+    _book(asset, notBefore) {
+        return this.bookTap ? this.bookTap.get(asset, notBefore) : fetchBook(this.cfg.clobHost, asset);
+    }
+
+    setFeeSchedules(fs) {
+        this.feeSchedules = fs;
+    }
+
+    /**
+     * The market's fee schedule for this wallet, or null for fee-free. Never
+     * rejects: a failed lookup is charged no fee and flagged in `error`.
+     */
+    async _feeSchedule(w, asset) {
+        if (w.settings.feeMode === "off") return null;
+        if (!this.feeSchedules) return { enabled: false, rate: 0, error: "fee schedules not wired" };
+        try {
+            return await this.feeSchedules.get(asset);
+        } catch (e) {
+            this.log.warn(`Sim: fee schedule for ${asset.slice(0, 10)}.. unavailable (${e.message}), no fee charged`);
+            return { enabled: false, rate: 0, error: e.message };
         }
     }
 
@@ -140,7 +174,12 @@ export class SimEngine {
                 w.open = w.open || {};
                 w.copies = w.copies || [];
                 w.events = w.events || [];
+                w.execs = w.execs || [];
+                for (const x of w.execs) {
+                    if (x.copy.status === "pending") skipExec(x, "bot restarted before the copy finished");
+                }
                 w.settings = { ...DEFAULT_SETTINGS, ...w.settings };
+                delete w.settings.feeBps; // replaced by feeMode (real per-market fees)
                 this.wallets.set(w.id, w);
             }
             this.targetShares = raw.targetShares || {};
@@ -215,6 +254,7 @@ export class SimEngine {
             open: {},   // asset -> copy id
             copies: [],
             events: [],
+            execs: [],  // target fill vs our copy, one per target fill
         };
         this.wallets.set(w.id, w);
         this._event(w, "info", `Wallet created with $${fmt.usd(settings.capital)}`);
@@ -268,6 +308,7 @@ export class SimEngine {
         w.open = {};
         w.copies = [];
         w.events = [];
+        w.execs = [];
         this._event(w, "info", `Wallet reset to $${fmt.usd(w.deposited)}`);
         this._changed(w.id);
         return w;
@@ -334,7 +375,11 @@ export class SimEngine {
             touched = true;
             this._schedule(w, t, fraction);
         }
-        if (touched) this._save();
+        if (touched) {
+            // Warm the fee schedule alongside the book so the copy never waits on it.
+            this.feeSchedules?.get(t.asset).catch(() => {});
+            this._save();
+        }
     }
 
     _schedule(w, t, fraction) {
@@ -347,13 +392,23 @@ export class SimEngine {
         pend.set(key, { side: t.side, slug: t.slug, outcome: t.outcome, dueAt, targetPrice: t.price });
         this.priceFeed?.watch(t.asset);
 
+        const x = newExec(t);
+        x.copy.dueAt = dueAt;
+        w.execs.push(x);
+        if (w.execs.length > MAX_EXECS) w.execs.splice(0, w.execs.length - MAX_EXECS);
+        attachTargetBook(x, t, () => this._changed(w.id));
+
         this._lane(w.id, t.asset, async () => {
             await sleep(dueAt - Date.now());
             try {
                 if (!this.wallets.has(w.id)) return;
-                if (t.side === "BUY") await this._buy(w, t, detectedAt);
-                else await this._sell(w, t, fraction, detectedAt);
+                if (t.side === "BUY") await this._buy(w, t, detectedAt, x);
+                else await this._sell(w, t, fraction, detectedAt, x);
+            } catch (e) {
+                skipExec(x, `error: ${e.message}`);
+                throw e;
             } finally {
+                if (x.copy.status === "pending") skipExec(x, "not copied");
                 pend.delete(key);
                 this._changed(w.id);
             }
@@ -391,10 +446,13 @@ export class SimEngine {
         };
     }
 
-    async _buy(w, t, detectedAt) {
+    async _buy(w, t, detectedAt, x) {
         const s = w.settings;
+        // Link even a skipped or failed add-on buy to the open copy, so the
+        // copy lists every target buy, not only the ones we filled.
+        if (w.open[t.asset]) x.copyId = w.open[t.asset];
         if (t.price < s.priceMin || t.price > s.priceMax) {
-            return this._skip(w, t, `price ${fmt.cents(t.price)}c outside ${fmt.cents(s.priceMin)}-${fmt.cents(s.priceMax)}c`);
+            return this._skip(w, t, `price ${fmt.cents(t.price)}c outside ${fmt.cents(s.priceMin)}-${fmt.cents(s.priceMax)}c`, null, x);
         }
         let usd = s.sizeMode === "fixed" ? s.fixedUsd : t.usdSize * (s.copyPercent / 100);
         usd = Math.max(s.minTradeUsd, usd);
@@ -404,37 +462,42 @@ export class SimEngine {
         if (s.maxPositionUsd > 0) {
             const room = s.maxPositionUsd - (openCopy?.costUsd || 0);
             if (room < s.minTradeUsd - EPS) {
-                return this._skip(w, t, `position $${fmt.usd(openCopy?.costUsd || 0)} at max $${fmt.usd(s.maxPositionUsd)}`);
+                return this._skip(w, t, `position $${fmt.usd(openCopy?.costUsd || 0)} at max $${fmt.usd(s.maxPositionUsd)}`, null, x);
             }
             usd = Math.min(usd, room);
         }
-        const fee = s.feeBps / 10_000;
+        // A buy's fee is paid in shares, so the USDC spent is exactly `usd`.
         const free = w.cash - (this._reservedCash.get(w.id) || 0);
-        if (usd * (1 + fee) > free + EPS) {
-            const afford = free / (1 + fee);
-            if (afford < s.minTradeUsd - EPS) {
-                return this._skip(w, t, `not enough cash ($${fmt.usd(Math.max(0, free))} free)`);
+        if (usd > free + EPS) {
+            if (free < s.minTradeUsd - EPS) {
+                return this._skip(w, t, `not enough cash ($${fmt.usd(Math.max(0, free))} free)`, null, x);
             }
-            usd = afford;
+            usd = free;
         }
 
         const worst = Math.min(0.999, s.priceMax, t.price + s.maxSlippageCents / 100);
-        this._reservedCash.set(w.id, (this._reservedCash.get(w.id) || 0) + usd * (1 + fee));
+        this._reservedCash.set(w.id, (this._reservedCash.get(w.id) || 0) + usd);
+        orderExec(x, { limit: worst, wantUsd: usd });
         let book;
         let fill;
+        let sched;
         try {
-            book = await fetchBook(this.cfg.clobHost, t.asset);
+            [book, sched] = await Promise.all([this._book(t.asset, x.copy.dueAt), this._feeSchedule(w, t.asset)]);
             fill = walkBuy(book, usd, worst);
         } finally {
-            this._reservedCash.set(w.id, Math.max(0, (this._reservedCash.get(w.id) || 0) - usd * (1 + fee)));
+            this._reservedCash.set(w.id, Math.max(0, (this._reservedCash.get(w.id) || 0) - usd));
         }
+        const fee = takerFee("BUY", fill.walk, sched);
+        settleExec(x, { ...fill, at: book.fetchedAt, dryRun: true, fee: this._feeView(fee, sched) }, book);
         if (!(fill.shares > EPS)) {
             const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty";
-            return this._skip(w, t, `no fill: best ask ${best} > limit ${fmt.cents(worst)}c`);
+            return this._skip(w, t, `no fill: best ask ${best} > limit ${fmt.cents(worst)}c`, null, x);
         }
 
-        const feeUsd = fill.usd * fee;
-        w.cash -= fill.usd + feeUsd;
+        // The exchange keeps the fee out of the shares bought.
+        const netShares = Math.max(0, fill.shares - fee.shares);
+        const feeUsd = fee.usd;
+        w.cash -= fill.usd;
         w.fees += feeUsd;
 
         let c = openCopy;
@@ -465,42 +528,65 @@ export class SimEngine {
             w.open[t.asset] = c.id;
         }
         c.conditionId = c.conditionId || t.conditionId || "";
-        c.shares += fill.shares;
-        c.costUsd += fill.usd + feeUsd;
-        c.boughtShares += fill.shares;
+        c.shares += netShares;
+        c.costUsd += fill.usd;
+        c.boughtShares += netShares;
         c.boughtUsd += fill.usd;
         c.fees += feeUsd;
-        c.legs.push(this._leg("BUY", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, usd));
+        const leg = this._leg("BUY", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, usd);
+        leg.feeShares = fee.shares;
+        leg.netShares = netShares;
+        c.legs.push(leg);
+        x.copyId = c.id;
 
         const partial = fill.partial ? ` (partial, wanted $${fmt.usd(usd)})` : "";
         this._event(w, "buy",
-            `BUY ${fmt.shares(fill.shares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial} ` +
-            `| target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${c.slug}`, c.id);
+            `BUY ${fmt.shares(netShares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial}` +
+            `${this._feeNote(fee, sched, "BUY")} | target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${c.slug}`, c.id);
     }
 
-    async _sell(w, t, fraction, detectedAt) {
+    _feeView(fee, sched) {
+        if (!sched) return { mode: "off", usd: 0, shares: 0, rate: 0 };
+        return { mode: "polymarket", usd: fee.usd, shares: fee.shares, rate: fee.rate, exponent: fee.exponent, error: sched.error || null };
+    }
+
+    _feeNote(fee, sched, side) {
+        if (!sched) return "";
+        if (sched.error) return " | fee: schedule unavailable, none charged";
+        if (!(fee.usd > 0)) return " | no fee (fee-free market)";
+        return side === "BUY"
+            ? ` | fee $${fee.usd.toFixed(5)} = ${fmt.shares(fee.shares)} sh (rate ${fee.rate})`
+            : ` | fee $${fee.usd.toFixed(5)} (rate ${fee.rate})`;
+    }
+
+    async _sell(w, t, fraction, detectedAt, x) {
         const s = w.settings;
         const c = w.open[t.asset] ? this._copyById(w, w.open[t.asset]) : null;
-        if (!c || c.shares <= EPS) return this._skip(w, t, "no open copy to sell");
+        if (!c || c.shares <= EPS) return this._skip(w, t, "no open copy to sell", null, x);
+        x.copyId = c.id;
 
         const want = s.sellMode === "full" ? c.shares : c.shares * fraction;
-        if (!(want > EPS)) return this._skip(w, t, "sell sized to 0 shares");
+        if (!(want > EPS)) return this._skip(w, t, "sell sized to 0 shares", c.id, x);
         const worst = Math.max(0.001, t.price - s.maxSlippageCents / 100);
-        const book = await fetchBook(this.cfg.clobHost, t.asset);
+        orderExec(x, { limit: worst, wantShares: want });
+        const [book, sched] = await Promise.all([this._book(t.asset, x.copy.dueAt), this._feeSchedule(w, t.asset)]);
         const fill = walkSell(book, want, worst);
+        // A sell's fee comes out of the USDC proceeds.
+        const fee = takerFee("SELL", fill.walk, sched);
+        settleExec(x, { ...fill, at: book.fetchedAt, dryRun: true, fee: this._feeView(fee, sched) }, book);
         if (!(fill.shares > EPS)) {
             const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty";
-            return this._skip(w, t, `no fill: best bid ${best} < limit ${fmt.cents(worst)}c`, c.id);
+            return this._skip(w, t, `no fill: best bid ${best} < limit ${fmt.cents(worst)}c`, c.id, x);
         }
-        const feeUsd = fill.usd * (s.feeBps / 10_000);
+        const feeUsd = fee.usd;
         const pnl = this._reduce(w, c, fill.shares, fill.usd - feeUsd, feeUsd);
         c.legs.push(this._leg("SELL", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, want));
         if (c.shares <= EPS) this._close(w, c, "target sold", book.fetchedAt);
 
         const partial = fill.partial ? ` (partial, wanted ${fmt.shares(want)})` : "";
         this._event(w, "sell",
-            `SELL ${fmt.shares(fill.shares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial} ` +
-            `PnL ${fmt.pnl(pnl)} | target ${fmt.cents(t.price)}c (${(fraction * 100).toFixed(0)}% of its position) | ${c.slug}`, c.id);
+            `SELL ${fmt.shares(fill.shares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial}` +
+            `${this._feeNote(fee, sched, "SELL")} PnL ${fmt.pnl(pnl)} | target ${fmt.cents(t.price)}c (${(fraction * 100).toFixed(0)}% of its position) | ${c.slug}`, c.id);
     }
 
     /** Book a reduction of `shares` at net `proceeds`; returns realized PnL. */
@@ -555,7 +641,8 @@ export class SimEngine {
         };
     }
 
-    _skip(w, t, reason, copyId = null) {
+    _skip(w, t, reason, copyId = null, x = null) {
+        if (x) skipExec(x, reason);
         this._event(w, "skip",
             `${t.side} skipped: ${reason} | target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${t.slug} : ${t.outcome}`, copyId);
     }
@@ -678,11 +765,12 @@ export class SimEngine {
             losses,
             winRate: closed.length ? (wins / closed.length) * 100 : null,
             pending: pending.sort((a, b) => a.dueAt - b.dueAt),
+            execStats: execStats(w.execs),
             lastEvent: w.events[w.events.length - 1] || null,
         };
     }
 
-    detail(id, { copies = 150, events = 150 } = {}) {
+    detail(id, { copies = 150, events = 150, execs = 150 } = {}) {
         const w = this.wallets.get(id);
         if (!w) return null;
         return {
@@ -690,6 +778,7 @@ export class SimEngine {
             open: this._openView(w),
             copies: w.copies.slice(-copies).reverse(),
             events: w.events.slice(-events).reverse(),
+            execs: w.execs.slice(-execs).reverse(),
         };
     }
 

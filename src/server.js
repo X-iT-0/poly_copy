@@ -18,10 +18,11 @@ const MAX_BODY = 64 * 1024;
  * which stops a malicious web page from driving it via DNS rebinding.
  */
 export class UiServer {
-    constructor(cfg, logger, sim, status) {
+    constructor(cfg, logger, sim, execLog, status) {
         this.cfg = cfg;
         this.log = logger;
         this.sim = sim;
+        this.execLog = execLog; // the live bot's target-vs-copy executions
         this.status = status; // () => bot/feed status object
         this.clients = new Set();
         this._dirty = false;
@@ -47,6 +48,7 @@ export class UiServer {
             this.log.info(`Dashboard on http://127.0.0.1:${port}`);
         });
         this.sim.onChange(() => this._schedulePush());
+        this.execLog?.onChange(() => this._schedulePush());
         this.ticker = setInterval(() => this._schedulePush(), TICK_MS);
     }
 
@@ -98,12 +100,22 @@ export class UiServer {
     }
 
     _summary() {
-        return { status: this.status(), wallets: this.sim.summaries(), now: Date.now() };
+        return {
+            status: this.status(),
+            wallets: this.sim.summaries(),
+            live: this.execLog ? { stats: this.execLog.view(0).stats } : null,
+            now: Date.now(),
+        };
+    }
+
+    _detail(id, limit) {
+        if (id === "live") return this.execLog ? this.execLog.view(limit) : null;
+        return this.sim.detail(id, limit ? { copies: limit, events: limit, execs: limit } : undefined);
     }
 
     _send(ws, summary = this._summary()) {
         if (ws.readyState !== 1) return;
-        const detail = ws.selected ? this.sim.detail(ws.selected) : null;
+        const detail = ws.selected ? this._detail(ws.selected) : null;
         try { ws.send(JSON.stringify({ type: "state", ...summary, detail })); } catch { /* dropped client */ }
     }
 
@@ -129,7 +141,7 @@ export class UiServer {
             return this._json(res, 200, this._summary());
         }
         if (req.method === "GET" && parts[1] === "wallets" && parts[2] && parts.length === 3) {
-            const d = this.sim.detail(parts[2], { copies: 2_000, events: 300 });
+            const d = this._detail(parts[2], 2_000);
             return d ? this._json(res, 200, d) : this._json(res, 404, { error: "wallet not found" });
         }
 

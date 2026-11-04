@@ -8,6 +8,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { polygon } from "viem/chains";
 import { fmt } from "./logger.js";
 import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
+import { takerFee } from "./fees.js";
 
 // The CLOB rejects resting (GTC) orders below this size: "Size (1.25) lower
 // than the minimum: 5". Market/FAK orders are bound by $1 notional instead, so
@@ -60,10 +61,16 @@ export class Executor {
         this._clobFetch = globalThis.fetch.bind(globalThis);
         this._clobDispatcher = undefined;
         this.lastOrderNote = "";
+        this.feeSchedules = null;   // FeeSchedules, for dry-run taker fees
     }
 
     setPriceFeed(feed) {
         this.priceFeed = feed;
+    }
+
+    /** Dry run charges each market's real taker fee; live fills come net from the exchange. */
+    setFeeSchedules(fs) {
+        this.feeSchedules = fs;
     }
 
     setUserFeed(feed) {
@@ -727,12 +734,20 @@ export class Executor {
      */
     async _dryRunFak(tokenId, isBuy, amount, worstPrice) {
         let book;
+        let sched = null;
+        let feeError = null;
         try {
-            book = await fetchBook(this.cfg.clobHost, tokenId);
+            [book, sched] = await Promise.all([
+                fetchBook(this.cfg.clobHost, tokenId),
+                this.feeSchedules
+                    ? this.feeSchedules.get(tokenId).catch((e) => { feeError = e.message; return null; })
+                    : null,
+            ]);
         } catch (e) {
             this.lastOrderNote = `dry run: order book unavailable (${e.message})`;
             return null;
         }
+        if (feeError) this.log.warn(`Dry run: fee schedule for ${tokenId.slice(0, 10)}.. unavailable (${feeError}), no fee charged`);
         const fill = isBuy ? walkBuy(book, amount, worstPrice) : walkSell(book, amount, worstPrice);
         if (!(fill.shares > 0)) {
             const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty book";
@@ -745,13 +760,25 @@ export class Executor {
                 `within ${fmt.cents(worstPrice)}c`
             );
         }
+        // Taker fee as the exchange takes it: a buy receives fewer shares, a
+        // sell receives less USDC. shares/usd below are what we really end up
+        // with; gross* is the market fill before the fee.
+        const fee = takerFee(isBuy ? "BUY" : "SELL", fill.walk, sched);
+        const shares = isBuy ? Math.max(0, fill.shares - fee.shares) : fill.shares;
+        const usd = isBuy ? fill.usd : Math.max(0, fill.usd - fee.usd);
         const at = Date.now();
         return {
-            shares: fill.shares,
-            usd: fill.usd,
-            priceAvg: fill.priceAvg,
+            shares,
+            usd,
+            priceAvg: shares > 0 ? usd / shares : fill.priceAvg,
+            grossShares: fill.shares,
+            grossUsd: fill.usd,
+            fee: { mode: "polymarket", usd: fee.usd, shares: fee.shares, rate: fee.rate, exponent: fee.exponent, error: feeError },
             status: "matched",
             dryRun: true,
+            partial: fill.partial,
+            walk: fill.walk,
+            book, // the real book this fill walked, for the execution log
             repliedAt: at,
             filledAt: at,
         };
@@ -854,12 +881,14 @@ export class Executor {
         let usd = 0;
         let filledAt = NaN;
         let txHash = fill.txHash || "";
+        const walk = []; // [price, shares] per matched trade
         for (const t of trades) {
             const size = Number(t.size) || 0;
             const price = Number(t.price) || 0;
             if (size > 0 && price > 0) {
                 shares += size;
                 usd += size * price;
+                walk.push([price, size]);
             }
             const hash = t.transaction_hash || t.transactionHash || "";
             if (hash) txHash = hash;
@@ -878,6 +907,7 @@ export class Executor {
             filledAt: Number.isFinite(filledAt) ? filledAt : (fill.repliedAt || Date.now()),
             txHash: txHash || undefined,
             side,
+            walk: walk.sort((a, b) => (side === Side.BUY ? a[0] - b[0] : b[0] - a[0])),
         };
     }
 

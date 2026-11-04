@@ -237,6 +237,7 @@ export function loadConfig() {
         rtdsUrl: process.env.RTDS_WS_URL || "wss://ws-live-data.polymarket.com",
         clobHost: process.env.CLOB_HOST || "https://clob.polymarket.com",
         dataApiHost: process.env.DATA_API_HOST || "https://data-api.polymarket.com",
+        gammaHost: process.env.GAMMA_HOST || "https://gamma-api.polymarket.com",
         // REST fallback poll of the target's activity, in ms. 0 disables it.
         // Kept light — RTDS is primary; poll only catches socket gaps.
         pollIntervalMs: num("POLL_INTERVAL_MS", 2000),

@@ -10,6 +10,9 @@ import { SeenSet } from "./seen.js";
 import { Telegram } from "./telegram.js";
 import { SimEngine } from "./sim.js";
 import { UiServer } from "./server.js";
+import { BookTap } from "./orderbook.js";
+import { ExecLog } from "./execlog.js";
+import { FeeSchedules } from "./fees.js";
 
 const cfg = loadConfig();
 const log = new Logger("logs");
@@ -18,6 +21,12 @@ const fillSeen = new SeenSet("logs", log);
 const executor = new Executor(cfg, log);
 const telegram = new Telegram(cfg, log);
 const sim = new SimEngine(cfg, log, "logs");
+const bookTap = new BookTap(cfg.clobHost);
+const execLog = new ExecLog("logs", log);
+sim.setBookTap(bookTap);
+const feeSchedules = new FeeSchedules(cfg.gammaHost, log);
+sim.setFeeSchedules(feeSchedules);
+if (cfg.dryRun) executor.setFeeSchedules(feeSchedules);
 let polynode = null;
 let watcher = null;
 
@@ -103,15 +112,22 @@ function skipCopy(t, reason) {
         ? `${fmt.targetTag(t)} ${shortAddr(t.target)} ${t.side} ${fmt.shares(t.size)} @ ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${t.slug} : ${t.outcome}`
         : "";
     log.skip(reason, detail);
+    if (t) execLog.skipped(t, reason);
 }
 
 function onTargetTrade(t) {
-    // Paper wallets run after the live order is on its way, never before it.
+    const live = cfg.targetSet.has(t.target);
+    // Paper wallets and the detection book snapshot run after the live order
+    // is on its way, never before it.
     setImmediate(() => {
+        // Not enumerable: the trade object is logged and persisted elsewhere.
+        Object.defineProperty(t, "detectBook", { value: bookTap.get(t.asset), configurable: true });
+        if (live) execLog.attachBook(t);
         try { sim.onTargetTrade(t); } catch (e) { log.error(`Sim ${e.stack || e.message}`); }
     });
     // Dashboard-only targets are watched for the simulator, never copied live.
-    if (!cfg.targetSet.has(t.target)) return;
+    if (!live) return;
+    execLog.start(t);
 
     const sizing = cfg.sizingFor(t.target);
     t.n = sizing?.index;
@@ -139,13 +155,17 @@ function onTargetTrade(t) {
 
     executor.warm(t.asset, t.conditionId);
 
+    const failed = (e) => {
+        execLog.skipped(t, `error: ${e.message}`);
+        throw e;
+    };
     if (t.side === "BUY") {
-        enqueueLane(t.target, t.asset, () => copyBuy(t), true);
+        enqueueLane(t.target, t.asset, () => copyBuy(t).catch(failed), true);
         book.onTargetTrade(t);
     } else {
         const shareFraction = book.targetSellFraction(t);
         book.onTargetTrade(t);
-        enqueueLane(t.target, t.asset, () => copySell(t, shareFraction));
+        enqueueLane(t.target, t.asset, () => copySell(t, shareFraction).catch(failed));
     }
 }
 
@@ -227,6 +247,7 @@ async function copyBuy(t) {
     let fill;
     try {
         t.orderAt = Date.now();
+        execLog.order(t, { at: t.orderAt, limit: worstPrice, wantUsd: Math.floor(usd * 100) / 100 });
         fill = await executor.buy(t.asset, usd, worstPrice, t.price);
     } catch (e) {
         book.releaseBuyUsd(t.asset, usd);
@@ -283,6 +304,7 @@ async function copySell(t, shareFraction) {
     let fill;
     try {
         t.orderAt = Date.now();
+        execLog.order(t, { at: t.orderAt, limit: worstPrice, wantShares: Math.floor(shares * 100) / 100 });
         fill = await executor.sell(t.asset, shares, worstPrice, t.price);
     } catch (e) {
         book.releaseReserved(t.asset, shares);
@@ -333,6 +355,9 @@ function reportCopy(side, t, fill, rec, copyNote) {
     }
     if (fill) {
         log.info(`Fill ${side} order ${fill.orderID || ""}: ${fmt.shares(fill.shares)} shares / $${fmt.usd(fill.usd)} (status ${fill.status || "matched"})`);
+        // Dry run walked a real book; a live order gets the snapshot taken as
+        // it was sent (shared with the detection fetch, so no extra request).
+        execLog.filled(t, fill, fill.book || bookTap.get(t.asset, t.orderAt || Date.now()));
     }
     if (side === "BUY") {
         // Confirm always, not only when Telegram asks, so the book's numbers
@@ -403,6 +428,7 @@ async function confirmAndAdjust(side, t, fill, rec) {
     } catch (e) {
         log.warn(`Confirm ${side} ${fill.orderID || ""}: ${e.message}`);
     }
+    if (confirmed?.confirmed && !confirmed.dryRun) execLog.confirmed(t, confirmed);
     let pos = rec.pos;
     let pnl = rec.pnl;
     // What the book recorded (a sell may have been clamped to our holding).
@@ -595,7 +621,7 @@ async function main() {
 
     let ui = null;
     if (cfg.uiPort > 0) {
-        ui = new UiServer(cfg, log, sim, () => ({
+        ui = new UiServer(cfg, log, sim, execLog, () => ({
             dryRun: cfg.dryRun,
             liveTargets: cfg.targetAddresses,
             watching: cfg.watchSet.size,
@@ -622,6 +648,7 @@ async function main() {
                 users.stop();
                 book.flush();
                 sim.flush();
+                execLog.flush();
                 setTimeout(() => process.exit(0), 300);
             });
     };

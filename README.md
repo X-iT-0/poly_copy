@@ -109,7 +109,13 @@ Each *copy wallet* paper-trades one target wallet with its own settings and book
 - **Deposit** - starting capital. Raising it later deposits, lowering it withdraws.
 - **Copy delay** - how long after the target's fill is detected before the copy is sent.
 - **Sizing** - % of the target's trade or a fixed USD amount, clamped by min/max per trade
-  and a max per market, plus slippage limit, share-price band, sell mode and taker fee.
+  and a max per market, plus slippage limit, share-price band and sell mode.
+- **Fees** - on by default: each fill pays Polymarket's real taker fee,
+  `shares × rate × p × (1 − p)` per matched level (rounded to 5 decimals), with `rate`
+  read from the market's own fee schedule (Gamma `feeSchedule`: crypto 0.07, sports
+  0.03-0.05, politics 0.04, geopolitics free...). As on the exchange, a buy pays the fee in
+  shares (you receive fewer) and a sell pays it in USDC (smaller proceeds). The dry-run live
+  bot charges the same fees, so its book and Telegram PnL are net of fees too.
 - **Start / Pause / Reset / Delete**, all live - no restart needed. Wallets added here are
   subscribed on the feed immediately.
 
@@ -119,9 +125,17 @@ moved book gives a partial fill or no fill, exactly as a FAK would. Each round t
 market is one *copy* row - opened by the first copied buy, reduced by copied sells, closed
 when the target exits or the market resolves - with target vs. our price, lag, and PnL.
 
+The **Executions** tab lists every target fill next to the copy made from it: the target's
+price, shares and USD, and the real book when we detected the fill. Polymarket matches
+off-chain, so that book is already *after* the target's own fill and shows what was left at
+their price. Next to it: our copy's status (filled / partial / failed / skipped / pending),
+price, shares, the levels it took, and the real book it executed against. Click a row for
+both books side by side and the difference in price, shares, USD and time. The live
+bot keeps the same records for its own orders in `logs/executions.json`.
+
 Paper wallets never place orders and are separate from the live bot: live copying still
-uses only the `.env` targets (`TARGET_1`...). On first start one paused wallet is created
-per `.env` target. State lives in `logs/sim.json`. The server binds to `127.0.0.1` only,
+uses only the `.env` targets (`TARGET_1`...). Each `.env` target gets one paused wallet
+the first time it appears. State lives in `logs/sim.json`. The server binds to `127.0.0.1` only,
 since the process holds your private key; reach it remotely through an SSH tunnel
 (`ssh -L 4600:127.0.0.1:4600 server`), never by exposing the port.
 
