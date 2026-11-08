@@ -112,6 +112,8 @@ export class PolyNodeWatcher {
         this._connect();
         this.watchdog = setInterval(() => {
             if (this.stopped) return;
+            // Still handshaking: let handshakeTimeout / close handler decide.
+            if (this.ws && this.ws.readyState === WebSocket.CONNECTING) return;
             if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
                 if (!this._reconnectTimer) this._connect();
                 return;
@@ -151,6 +153,10 @@ export class PolyNodeWatcher {
         if (silent) {
             try { ws.removeAllListeners(); } catch { /* ignore */ }
         }
+        // Closing a CONNECTING socket emits "error" (closed before the
+        // connection was established). Without a listener Node throws it as
+        // an uncaught exception and the whole bot exits.
+        ws.on("error", () => { /* dropped socket */ });
         try { ws.close(); } catch { /* ignore */ }
         try { ws.terminate(); } catch { /* ignore */ }
     }
@@ -236,7 +242,10 @@ export class PolyNodeWatcher {
             this.log.warn(`PolyNode disconnected (${code}), reconnecting in ${delay}ms`);
             this._reconnectDelay = Math.min(50, Math.max(10, this._reconnectDelay * 2));
             clearTimeout(this._reconnectTimer);
-            this._reconnectTimer = setTimeout(() => this._connect(), delay);
+            this._reconnectTimer = setTimeout(() => {
+                this._reconnectTimer = null;
+                this._connect();
+            }, delay);
         });
     }
 
