@@ -5,7 +5,6 @@ import { Executor } from "./executor.js";
 import { TargetWatcher } from "./watcher.js";
 import { PriceFeed } from "./prices.js";
 import { UserFeed } from "./userfeed.js";
-import { PolyNodeWatcher } from "./polynode.js";
 import { SeenSet } from "./seen.js";
 import { Telegram } from "./telegram.js";
 import { SimEngine } from "./sim.js";
@@ -27,7 +26,6 @@ sim.setBookTap(bookTap);
 const feeSchedules = new FeeSchedules(cfg.gammaHost, log);
 sim.setFeeSchedules(feeSchedules);
 if (cfg.dryRun) executor.setFeeSchedules(feeSchedules);
-let polynode = null;
 let watcher = null;
 
 /** Feeds listen to the live targets plus every dashboard copy wallet's target. */
@@ -38,7 +36,6 @@ function syncWatchSet() {
     cfg.watchSet.clear();
     for (const a of next) cfg.watchSet.add(a);
     log.info(`Watching ${cfg.watchSet.size} wallet(s) (${cfg.targetSet.size} live, rest simulated)`);
-    polynode?.refreshWallets();
     watcher?.refreshWallets();
 }
 telegram.setBalanceSource(async () => {
@@ -136,21 +133,6 @@ function onTargetTrade(t) {
     } else if (sizing) {
         const p = sizing.percentFor(t.usdSize);
         t.copyPct = sizing.finalPercent !== 100 ? p * (sizing.finalPercent / 100) : p;
-    }
-
-    // RTDS/poll fire after the target tx is already in a block. Copying then
-    // lands 2–3 Polygon blocks later and pays the moved book (24c target → 87c).
-    // Same-block copies only happen from PolyNode pending (mempool).
-    // PEAK_ENABLE=true still copies those late confirmed fills.
-    if (
-        t.side === "BUY" &&
-        cfg.polynodeKey &&
-        !cfg.peakEnable &&
-        t.source !== "polynode-pending"
-    ) {
-        skipCopy(t, `late feed [${t.source}] — PEAK_ENABLE=false, PolyNode pending only`);
-        book.onTargetTrade(t);
-        return;
     }
 
     executor.warm(t.asset, t.conditionId);
@@ -562,7 +544,7 @@ async function main() {
     log.info(
         cfg.passiveMode
             ? `execution PATIENT | never worse than the target's fill price | work resting order ${cfg.passiveWaitMs}ms | fallback ${cfg.passiveFallback}`
-            : `execution FAST | FAK on PolyNode pending only | limit = target price + ${cfg.maxSlippageCents}c`
+            : `execution FAST | FAK on the Polymarket activity feed | limit = target price + ${cfg.maxSlippageCents}c`
     );
     if (cfg.maxSlippageCents >= 25) {
         log.warn(
@@ -602,18 +584,9 @@ async function main() {
     syncWatchSet();
     sim.onAddressesChanged(syncWatchSet);
 
-    polynode = new PolyNodeWatcher(cfg, log, onTargetTrade, fillSeen);
-    if (polynode.start()) {
-        log.info(
-            cfg.peakEnable
-                ? "Target feed: PolyNode only (pending same-block; PEAK_ENABLE=true also copies confirmed PolyNode fills). RTDS off"
-                : "Target feed: PolyNode pending only (same-block). RTDS off. PEAK_ENABLE=false skips already-blocked txs"
-        );
-    } else {
-        log.warn("No POLYNODE_KEY set - falling back to the Polymarket activity socket only");
-        watcher = new TargetWatcher(cfg, log, onTargetTrade, fillSeen);
-        watcher.start();
-    }
+    watcher = new TargetWatcher(cfg, log, onTargetTrade, fillSeen);
+    watcher.start();
+    log.info("Target feed: Polymarket RTDS activity socket (REST poll backstop)");
     setInterval(() => {
         checkResolutions().catch(() => {});
         sim.checkResolutions().catch(() => {});
@@ -625,9 +598,7 @@ async function main() {
             dryRun: cfg.dryRun,
             liveTargets: cfg.targetAddresses,
             watching: cfg.watchSet.size,
-            feed: cfg.polynodeKey
-                ? { name: "PolyNode", healthy: !!polynode.healthy }
-                : { name: "Polymarket RTDS", healthy: !!watcher?.wsHealthy },
+            feed: { name: "Polymarket RTDS", healthy: !!watcher?.wsHealthy },
             startedAt,
         }));
         ui.start();
@@ -638,7 +609,6 @@ async function main() {
         log.info("Shutting down");
         ui?.stop();
         watcher?.stop();
-        polynode.stop();
         executor.stop();
         // Never leave a passive order resting in the book after we exit.
         executor.cancelOpen()

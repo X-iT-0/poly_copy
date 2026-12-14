@@ -1,11 +1,11 @@
 {
-  "name": "poly-coopy",
-  "version": "1.0.0",
-  "description": "Polymarket copy-trading bot: mirrors a target wallet's buys/sells with fast FAK market orders",
+  "name": "poly-copy",
+  "version": "2.0.0",
+  "description": "Polymarket copy-trading bot (NEX): mirrors a target wallet's buys/sells with fast FAK market orders, direct on Polymarket feeds",
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",

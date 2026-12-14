@@ -1,8 +1,9 @@
-# poly-coopy - Polymarket copy-trading bot
+# poly-copy - Polymarket copy-trading bot (NEX)
 
-Mirrors every buy/sell of one or more target wallets in real time.
+Mirrors every buy/sell of one or more target wallets in real time, directly on
+Polymarket's feeds and CLOB API under the NEX matching engine.
 
-- **Language:** Node.js (v22+). Best fit for Windows here: the official Polymarket CLOB client is TypeScript/JS, and Node's event loop handles the WebSocket feed and order posting with minimal latency and no build step.
+- **Language:** Node.js (v24+). Best fit for Windows here: the official Polymarket CLOB client is TypeScript/JS, and Node's event loop handles the WebSocket feed and order posting with minimal latency and no build step.
 - **Feed:** Polymarket Real-Time Data Socket (`wss://ws-live-data.polymarket.com`, `activity` topic, `orders_matched` + `trades`). A light REST poll of the data-api runs as a safety net for dropped socket messages.
 - **Execution:** signed FAK (fill-and-kill) market orders posted straight to the CLOB. Market metadata (tick size, neg-risk, fee rate) is prefetched and cached per token, so repeat trades on a market are a single sign + POST.
 
@@ -33,38 +34,23 @@ To just watch the target's live activity without any trading logic:
 npm run listen
 ```
 
-## Feeds: PolyNode first
+## Feeds: Polymarket direct (NEX era)
 
-With `POLYNODE_KEY` set, the primary feed is PolyNode's decoded mempool stream -
-the target's fills arrive **before** the transaction confirms on Polygon.
-The socket asks only for **pending** fills (confirmed copies of the same trade
-are unused) and skips the historical snapshot on connect, so billed transfer
-stays on live target activity.
-Measured against the Polymarket activity socket on the same wallet, PolyNode was
-first on 39/39 transactions with a median lead of **2.2 seconds**.
+The primary feed is Polymarket's real-time activity socket (RTDS,
+`wss://ws-live-data.polymarket.com`): the target's fills stream in the moment
+the exchange reports the match. Under the NEX matching engine, matching is
+decoupled from on-chain settlement, so the match event is the earliest public
+signal of a target fill.
 
-The Polymarket socket and the REST poll keep running as backups. A shared dedup
-set means whichever feed sees a fill first is the one that gets copied.
-
-That dedup works at the transaction level, not just per fill: PolyNode reports
-every leg of a match separately while the Polymarket feeds report one aggregated
-row at an average price, so a `(transaction, token, side)` tuple is owned by the
-feed that reports it first and the others are locked out of it.
-
-Two things to know:
-
-- Fills are copied while still **pending**, so in principle a copied trade could
-  fail to confirm. That is the trade being made for the head start.
-- Only the target's own signed orders are copied. The wallet filter delivers the
-  whole settlement bundle, and the counterparty view of a fill carries the
-  opposite token and the complement price (a 70c buy of Down looks like a 30c
-  sell of Up), which would otherwise copy as a phantom trade in the wrong
-  direction.
+A light REST poll of the Data API keeps running as a backstop for socket gaps.
+A shared dedup set means whichever feed sees a fill first is the one that gets
+copied; a `(transaction, token, side)` tuple is owned by the feed that reports
+it first and the other is locked out of it.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `POLYNODE_KEY` | PolyNode API key; unset = Polymarket feeds only | - |
-| `POLYNODE_WS_URL` | Override the socket endpoint | `wss://ws.polynode.dev/ws` |
+| `RTDS_WS_URL` | Activity socket endpoint | `wss://ws-live-data.polymarket.com` |
+| `POLL_INTERVAL_MS` | REST backstop poll, ms (0 = off) | `2000` |
 
 ## Execution: fast by default
 
@@ -150,7 +136,6 @@ since the process holds your private key; reach it remotely through an SSH tunne
 | `TARGET_N_PRICE_MIN` / `TARGET_N_PRICE_MAX` | That target's buy-price band ($/share). Unset = `0`..`1` (no filter) |
 | `MIN_TARGET_BUY_USD` | Ignore target buys smaller than this (dust filter) |
 | `MIN_POSITION_USD` / `MAX_POSITION_USD` | `MAX` is the total open value per token. Further copies of that token are skipped once at cap |
-| `PEAK_ENABLE` | `true` = also copy PolyNode fills after the target tx is already in a block. `false` = pending only (same-block). RTDS is off when `POLYNODE_KEY` is set |
 | `MAX_SLIPPAGE_CENTS` | Accept fills up to this many cents worse than the target's price |
 | `SELL_MODE` | `proportional` (sell the fraction the target sold) or `full` (close everything) |
 | `BUY_COOLDOWN_MS` | One target order can print as several fills; ignore repeat buy fills on the same token for this long |

@@ -221,18 +221,10 @@ export function loadConfig() {
             ? null
             : Number(process.env.SIGNATURE_TYPE),
 
-        // ---- feeds ----
-        // PolyNode decodes Polymarket orders straight from the mempool, so
-        // fills arrive seconds before they confirm on-chain - well ahead of the
-        // activity socket or the data-api. Primary feed when a key is set.
-        polynodeKey: (process.env.POLYNODE_KEY || "").trim(),
-        polynodeWsUrl: process.env.POLYNODE_WS_URL || "wss://ws.polynode.dev/ws",
-        // true  = also copy after the target tx is already in a block (RTDS/poll).
-        // false = skip those late buys; only PolyNode pending (same-block).
-        peakEnable: bool("PEAK_ENABLE", false),
-        // Ignore fills older than this. Mempool feeds replay snapshots on
-        // connect and can surface stale transactions; copying one means
-        // ordering into a market that has already ended.
+        // ---- feeds (Polymarket direct, NEX era) ----
+        // Ignore fills older than this. Feeds can replay recent history on
+        // connect; copying a stale fill means ordering into a market that has
+        // already moved or ended.
         maxFillAgeSec: num("MAX_FILL_AGE_SEC", 120),
         rtdsUrl: process.env.RTDS_WS_URL || "wss://ws-live-data.polymarket.com",
         clobHost: process.env.CLOB_HOST || "https://clob.polymarket.com",

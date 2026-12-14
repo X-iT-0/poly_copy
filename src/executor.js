@@ -309,11 +309,14 @@ export class Executor {
         const clob = this._clob();
         const cond = clob?.tokenConditionMap?.[tokenId];
         if (!cond) return;
+        // Same market, same exchange domain: siblings inherit the order version.
+        const orderVersion = this.metaCache.get(tokenId)?.orderVersion;
         for (const [id, mapped] of Object.entries(clob.tokenConditionMap || {})) {
             if (mapped !== cond || this.metaCache.has(id)) continue;
             const meta = {
                 tickSize: this._tickKey(clob.tickSizes[id] || "0.01"),
                 negRisk: !!clob.negRisk[id],
+                orderVersion,
             };
             this.metaCache.set(id, meta);
             this._primeClientMeta(id, meta, cond);
@@ -324,9 +327,11 @@ export class Executor {
      * Sign without createMarketOrder() — that path always GET /markets-by-token
      * + /clob-markets for unknown tokens (~80–150ms) before the FAK POST.
      */
-    async _signMarketOrder(tokenId, side, amount, price, tick, negRisk) {
+    async _signMarketOrder(tokenId, side, amount, price, tick, negRisk, orderVersion) {
         const clob = this._clob();
-        const version = clob.cachedVersion ?? await clob.resolveVersion();
+        const version = orderVersion ?? clob.cachedVersion ?? await clob.resolveVersion();
+        // exchangeV3 is one contract for all markets: negRisk never applies.
+        if (version === 3) negRisk = false;
         /** @type {any} */
         const orderToSign = {
             tokenID: tokenId,
@@ -385,6 +390,9 @@ export class Executor {
             const meta = {
                 tickSize: this._tickKey(row.orderPriceMinTickSize || 0.01),
                 negRisk: Boolean(row.negRisk),
+                // Protocol V2 markets (gamma/book "version":"v2") sign with the
+                // exchangeV3 domain; CTF markets stay on the global /version.
+                orderVersion: row.version === "v2" ? 3 : undefined,
             };
             const cond = row.conditionId || row.condition_id || "";
             let n = 0;
@@ -537,8 +545,13 @@ export class Executor {
     async _restAndWork(tokenId, side, size, price, meta) {
         let resp;
         try {
+            // Protocol V2 markets take the asset as positionID, which routes the
+            // client to exchangeV3 signing; CTF markets keep the tokenID path.
+            const asset = meta.orderVersion === 3
+                ? { positionID: tokenId }
+                : { tokenID: tokenId };
             resp = await this.client.createAndPostOrder(
-                { tokenID: tokenId, side, price, size },
+                { ...asset, side, price, size },
                 { tickSize: meta.tickSize, negRisk: meta.negRisk },
                 OrderType.GTC,
                 true, // postOnly: reject rather than cross, so we are always the maker
@@ -713,10 +726,18 @@ export class Executor {
         const meta = warmMeta || this._hotMeta(tokenId);
         this._ensureMeta(tokenId).catch(() => {});
         let posted = await this._postSignedFak(tokenId, side, amount, worstPrice, meta, refPrice);
-        if (posted.fail && this._isMetaReject(posted.error) && !warmMeta) {
+        if (posted.fail && this._isVersionMismatch(posted.error)) {
+            // Wrong exchange domain for this market: flip between the global
+            // version and exchangeV3 (v2-book markets), remember what worked.
+            const flipped = { ...meta, orderVersion: meta.orderVersion === 3 ? undefined : 3 };
+            this.log.warn(`Order version mismatch on ${tokenId.slice(0, 10)}.. - retrying as ${flipped.orderVersion ?? "global"}`);
+            posted = await this._postSignedFak(tokenId, side, amount, worstPrice, flipped, refPrice);
+            if (!posted.fail) this.metaCache.set(tokenId, flipped);
+        } else if (posted.fail && this._isMetaReject(posted.error) && !warmMeta) {
             const fetched = await this._meta(tokenId);
             if (fetched.tickSize !== meta.tickSize || !!fetched.negRisk !== !!meta.negRisk) {
-                posted = await this._postSignedFak(tokenId, side, amount, worstPrice, fetched, refPrice);
+                posted = await this._postSignedFak(tokenId, side, amount, worstPrice,
+                    { ...fetched, orderVersion: fetched.orderVersion ?? meta.orderVersion }, refPrice);
             }
         }
         if (posted.fill) return posted.fill;
@@ -793,7 +814,7 @@ export class Executor {
         const price = this._clampPrice(worstPrice, tick);
         try {
             const t0 = Date.now();
-            const signed = await this._signMarketOrder(tokenId, side, amount, price, tick, meta.negRisk);
+            const signed = await this._signMarketOrder(tokenId, side, amount, price, tick, meta.negRisk, meta.orderVersion);
             const signedAt = Date.now();
             const resp = await this._postFast(signed, OrderType.FAK);
             const fill = this._parseFill(resp, side, amount, price, refPrice);
@@ -813,6 +834,12 @@ export class Executor {
         return m.includes("tick") || m.includes("invalid price") || m.includes("neg risk")
             || m.includes("signature") || m.includes("order hash") || m.includes("order version")
             || m.includes("exchange");
+    }
+
+    /** NEX rejects an order signed for the wrong exchange domain with this literal. */
+    _isVersionMismatch(e) {
+        const m = String(e?.message || "").toLowerCase();
+        return m.includes("order_version_mismatch") || m.includes("order version");
     }
 
     /**

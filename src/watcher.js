@@ -15,7 +15,7 @@ export class TargetWatcher {
         this.cfg = cfg;
         this.log = logger;
         this.onTrade = onTrade;
-        // Shared with the PolyNode feed so a fill is only ever copied once.
+        // Shared dedup set: the socket and the REST poll see the same fills.
         this.seen = seen || new SeenSet(dir, logger);
         this.ws = null;
         this.pingTimer = null;
@@ -170,6 +170,15 @@ export class TargetWatcher {
         if (!this.cfg.watchSet.has(wallet)) return;
         if (!p.asset || !p.side || !p.price || !p.size) return;
 
+        // Feeds can replay recent fills on reconnect; a stale copy orders into
+        // a market that has already moved or ended.
+        const maxAge = this.cfg.maxFillAgeSec ?? 120;
+        const tsSec = Number(p.timestamp) || 0;
+        if (maxAge > 0 && tsSec > 0) {
+            const fillSec = tsSec > 1e12 ? Math.floor(tsSec / 1000) : tsSec;
+            if (Math.floor(Date.now() / 1000) - fillSec > maxAge) return;
+        }
+
         const side = String(p.side).toUpperCase();
         if (side !== "BUY" && side !== "SELL") return;
 
@@ -196,20 +205,6 @@ export class TargetWatcher {
             detectedAt: Date.now(),
             source,
         };
-        // Pending mempool fills must win the same-block race. When PEAK is
-        // off, ignore already-blocked buys entirely. When PEAK is on, wait
-        // briefly so PolyNode pending can claim first; only then copy late.
-        if (side === "BUY" && this.cfg.polynodeKey) {
-            if (!this.cfg.peakEnable) return;
-            setTimeout(() => {
-                if (this.stopped) return;
-                if (this.seen.claimedBy(trade, "polynode")) return;
-                if (!this.seen.claim(trade)) return;
-                this.onTrade(trade);
-            }, 1500);
-            return;
-        }
-
         if (!this.seen.claim(trade)) return;
         this.onTrade(trade);
     }
