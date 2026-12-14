@@ -69,10 +69,21 @@ export class PriceFeed {
 
     _connect() {
         if (this.stopped) return;
-        const ws = new WebSocket(MARKET_WS);
+        const ws = new WebSocket(MARKET_WS, {
+            perMessageDeflate: false, // book snapshots are large; CPU < latency
+            skipUTF8Validation: true,
+            handshakeTimeout: 5_000,
+        });
         this.ws = ws;
 
         ws.on("open", () => {
+            try {
+                const sock = ws._socket;
+                if (sock) {
+                    sock.setNoDelay(true); // a held book tick = a mispriced take/rest call
+                    sock.setKeepAlive(true, 5_000);
+                }
+            } catch { /* optional TCP tweaks */ }
             this._reconnectDelay = 200;
             this.lastMsgAt = Date.now();
             clearInterval(this.pingTimer);

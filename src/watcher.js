@@ -22,7 +22,7 @@ export class TargetWatcher {
         this.pollTimer = null;
         this.stopped = false;
         this.startTimeSec = Math.floor(Date.now() / 1000);
-        this._reconnectDelay = 200;
+        this._reconnectDelay = 50;
         this.wsHealthy = false;
         // The activity topic is a firehose (~50 msgs/s, ~200 wallets). Addresses
         // arrive EIP-55 checksummed, so match both forms case-exactly and skip
@@ -79,12 +79,20 @@ export class TargetWatcher {
         this.log.info(`Connecting to RTDS ${this.cfg.rtdsUrl} ...`);
         const ws = new WebSocket(this.cfg.rtdsUrl, {
             perMessageDeflate: false, // lower latency, less CPU on the firehose
+            skipUTF8Validation: true, // JSON.parse re-validates; skip the double pass
             handshakeTimeout: 5_000,
         });
         this.ws = ws;
 
         ws.on("open", () => {
-            this._reconnectDelay = 200;
+            try {
+                const sock = ws._socket;
+                if (sock) {
+                    sock.setNoDelay(true); // don't let Nagle hold a target fill
+                    sock.setKeepAlive(true, 5_000);
+                }
+            } catch { /* optional TCP tweaks */ }
+            this._reconnectDelay = 50;
             this.wsHealthy = true;
             this.lastMsgAt = Date.now();
             this.log.info("RTDS connected, subscribing to activity feed");
@@ -134,7 +142,7 @@ export class TargetWatcher {
             if (this.stopped) return;
             const delay = this._reconnectDelay;
             this.log.warn(`RTDS disconnected, reconnecting in ${delay}ms`);
-            this._reconnectDelay = Math.min(5_000, this._reconnectDelay * 2);
+            this._reconnectDelay = Math.min(2_000, this._reconnectDelay * 2);
             setTimeout(() => this._connect(), delay);
         });
     }

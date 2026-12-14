@@ -103,10 +103,21 @@ export class UserFeed {
 
     _connect() {
         if (this.stopped) return;
-        const ws = new WebSocket(USER_WS, { perMessageDeflate: false, handshakeTimeout: 5_000 });
+        const ws = new WebSocket(USER_WS, {
+            perMessageDeflate: false,
+            skipUTF8Validation: true,
+            handshakeTimeout: 5_000,
+        });
         this.ws = ws;
 
         ws.on("open", () => {
+            try {
+                const sock = ws._socket;
+                if (sock) {
+                    sock.setNoDelay(true); // fill events gate the passive wait loop
+                    sock.setKeepAlive(true, 5_000);
+                }
+            } catch { /* optional TCP tweaks */ }
             this._reconnectDelay = 200;
             this.lastMsgAt = Date.now();
             this.connected = true;

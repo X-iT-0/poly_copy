@@ -110,8 +110,11 @@ export class Executor {
             this._clobDispatcher = new undici.Agent({
                 keepAliveTimeout: 30_000,
                 keepAliveMaxTimeout: 60_000,
-                connections: 2,
+                // Buys fire in parallel across targets; 2 sockets made a burst
+                // of FAKs queue behind each other (and the /ok keep-alive).
+                connections: 4,
                 pipelining: 1,
+                connect: { timeout: 3_000 },
             });
             this._clobFetch = (url, opts) => undici.fetch(url, { ...opts, dispatcher: this._clobDispatcher });
         } catch { /* Node fetch fallback */ }
