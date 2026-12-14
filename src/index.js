@@ -12,6 +12,7 @@ import { UiServer } from "./server.js";
 import { BookTap } from "./orderbook.js";
 import { ExecLog } from "./execlog.js";
 import { FeeSchedules } from "./fees.js";
+import { fetchPositions } from "./dataapi.js";
 
 const cfg = loadConfig();
 const log = new Logger("logs");
@@ -496,10 +497,7 @@ async function checkResolutions() {
 }
 
 async function seedOneTarget(addr) {
-    const url = `${cfg.dataApiHost}/positions?user=${addr}&limit=500&sizeThreshold=0.1`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const rows = await res.json();
+    const rows = await fetchPositions(cfg.dataApiHost, addr);
     let n = 0;
     for (const r of rows) {
         if (r.asset && Number(r.size) > 0) {

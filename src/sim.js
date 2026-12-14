@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { fmt } from "./logger.js";
 import { DebouncedJsonStore } from "./persist.js";
 import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
+import { fetchPositions } from "./dataapi.js";
 import { takerFee } from "./fees.js";
 import { MAX_EXECS, newExec, attachTargetBook, orderExec, settleExec, skipExec, execStats } from "./execlog.js";
 
@@ -330,10 +331,7 @@ export class SimEngine {
     /** Target's current holdings, so the first copied sell can be sized proportionally. */
     async seedTarget(address) {
         const startedAt = Date.now();
-        const url = `${this.cfg.dataApiHost}/positions?user=${address}&limit=500&sizeThreshold=0.1`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const rows = await res.json();
+        const rows = await fetchPositions(this.cfg.dataApiHost, address);
         const map = {};
         for (const r of rows) {
             if (r.asset && Number(r.size) > 0) map[r.asset] = Number(r.size);

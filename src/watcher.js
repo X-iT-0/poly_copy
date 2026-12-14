@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 import { getAddress } from "viem";
 import { SeenSet } from "./seen.js";
+import { fetchActivity } from "./dataapi.js";
 
 const PING_INTERVAL_MS = 5_000;
 const STALE_MS = 12_000;
@@ -154,11 +155,12 @@ export class TargetWatcher {
     }
 
     async _pollUser(addr) {
-        const url = `${this.cfg.dataApiHost}/activity?user=${addr}&type=TRADE&limit=20`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-        if (!res.ok) return;
-        const rows = await res.json();
-        if (!Array.isArray(rows)) return;
+        let rows;
+        try {
+            rows = await fetchActivity(this.cfg.dataApiHost, addr, 20);
+        } catch {
+            return; // backstop only — the socket is primary
+        }
         for (const r of rows) {
             if ((r.timestamp || 0) < this.startTimeSec) continue;
             this._handle(r, "poll");
