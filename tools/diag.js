@@ -44,4 +44,4 @@ ws.on("message", (d) => {
 ws.on("close", (c, r) => console.log("closed", c, r.toString()));
 ws.on("error", (e) => console.log("error", e.message));
 
-setInterval(() => console.log(`--- ${new Date().toISOString()} total=${count}`, JSON.stringify(byType)), 15000);
+setInterval(() => console.log(`--- ${new Date().toLocaleString("en-US", { timeZone: "America/New_York", hour12: false })} ET total=${count}`, JSON.stringify(byType)), 15000);

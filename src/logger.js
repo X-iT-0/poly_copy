@@ -1,11 +1,26 @@
 import fs from "node:fs";
 import path from "node:path";
 
+// All displayed times are US Eastern, matching Polymarket's own UI/market
+// naming (e.g. "December 14, 3:50AM-3:55AM ET" windows).
+const ET_FMT = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23",
+});
+
+function etParts(d) {
+    const o = {};
+    for (const part of ET_FMT.formatToParts(d)) o[part.type] = part.value;
+    return o;
+}
+
 function ts() {
     const d = new Date();
-    const p = (n, w = 2) => String(n).padStart(w, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
-        `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+    const o = etParts(d);
+    const ms = String(d.getMilliseconds()).padStart(3, "0");
+    return `${o.year}-${o.month}-${o.day} ${o.hour}:${o.minute}:${o.second}.${ms} ET`;
 }
 
 export class Logger {
@@ -92,13 +107,14 @@ export const fmt = {
         }
         return extra ? `[Target ${idx} - ${extra}]` : `[Target ${idx}]`;
     },
+    /** HH:MM:SS.mmm in US Eastern time, like Polymarket's own clocks. */
     clock(input) {
         const d = input instanceof Date ? input
             : typeof input === "number"
                 ? new Date(input > 1e12 ? input : input * 1000)
                 : new Date();
         if (Number.isNaN(d.getTime())) return "--:--:--.---";
-        const p = (n, w = 2) => String(n).padStart(w, "0");
-        return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+        const o = etParts(d);
+        return `${o.hour}:${o.minute}:${o.second}.${String(d.getMilliseconds()).padStart(3, "0")}`;
     },
 };
