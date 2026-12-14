@@ -20,10 +20,10 @@
     "diag": "node --env-file=.env tools/diag.js"
   },
   "dependencies": {
-    "@polymarket/clob-client-v2": "^1.1.0",
+    "@polymarket/clob-client-v2": "^1.3.1",
+    "undici": "^7.16.0",
     "viem": "^2.46.3",
-    "ws": "^8.18.0",
-    "undici": "^7.16.0"
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
