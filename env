@@ -1,0 +1,67 @@
+POLYMARKET_PRIVATE_KEY=0x46e6d363cba572c649e38a21406c52539a596c884798aa4a5d7a8ec9413df7ed
+POLYMARKET_ADDRESS=0xddc29469A7Aa9792321426d8A186F197D6cED725
+POLYMARKET_RELAYER_API_KEY=01a15941-93e5-7065-8a9a-5e1b4c1fcd82
+POLYMARKET_RELAYER_API_KEY_ADDRESS=0xd2db561d9d62a065b669da51aaba28c67238f9db
+
+# Bot: @Urgent_Poly_Sniper_bot
+TELEGRAM_BOT_TOKEN=8906637436:AAEXyrtbLPC1asYm2DUpJsXhhHD_w_99lXM
+# One or more chat ids, comma-separated (e.g. 111,222)
+TELEGRAM_CHAT_ID=8205265346
+TELEGRAM_FILL_TITLE= 🟦 Copy bot filled
+TELEGRAM_CLOSE_TITLE=🟨 Copy bot closed
+# ---------------- copy settings ----------------
+# true = ignore percent/tiers and always buy FIXED_AMOUNT USD per copy.
+FIXED=false
+FIXED_AMOUNT=5
+# Add TARGET_2 / TARGET_3 / ... with the same keys (copy % + price band).
+# COPY_TIERS = maxUsd:percent pairs, e.g. 10:50,50:20,100:10
+TARGET_2=0xe18ecc345e00ee7c4f2d1f676f3dd2acb112f826
+TARGET_2_PRICE_MIN=0
+TARGET_2_PRICE_MAX=0.9
+# TARGET_1_COPY_TIERS=10:500,20:200,40:100
+TARGET_2_COPY_PERCENT=0.01
+TARGET_2_FINAL_PERCENT=100
+
+
+TARGET_1=0x3eb31daa061a19855cbf0a4884c202fb86976a2a
+TARGET_1_PRICE_MIN=0
+TARGET_1_PRICE_MAX=0.9
+# TARGET_1_COPY_TIERS=10:500,20:200,40:100
+TARGET_1_COPY_PERCENT=0.01
+TARGET_1_FINAL_PERCENT=100
+
+
+TARGET_3=0x0df2c9deeb278ade65454023eca05cdcaa025d51
+TARGET_3_PRICE_MIN=0
+TARGET_3_PRICE_MAX=0.9
+# TARGET_1_COPY_TIERS=10:500,20:200,40:100
+TARGET_3_COPY_PERCENT=0.01
+TARGET_3_FINAL_PERCENT=100
+
+
+# Target buys smaller than this (USD) are treated as dust.pm
+MIN_TARGET_BUY_USD=1
+# true = still copy dust buys, sized up to MIN_POSITION_USD.
+# false = skip dust buys (old behavior).
+COPY_SMALL_BUYS=false
+# Clamp of our TOTAL open value per token (USD), not per copy.
+# Once a position is at MAX, further copies of that token are skipped
+# (same target or other targets). Remaining room can still be filled.
+# CLOB minimum is $1.
+MIN_POSITION_USD=1.01
+MAX_POSITION_USD=200
+
+# ---------------- execution ----------------
+# Target feed: Polymarket activity socket (RTDS) + data-api poll backup (POLL_INTERVAL_MS, default 2000).
+
+# Accept fills up to this many cents worse than the target's fill price
+MAX_SLIPPAGE_CENTS=3
+# proportional = sell the same fraction the target sold, full = close everything on any target sell.
+# When FIXED=true, sells are always proportional to the target buy USD you mirrored
+# (e.g. they bought $120 across 3 fills / you bought 3x$5; they sell 50% -> you sell 50%).
+SELL_MODE=proportional
+# 0=EOA, 1=email/Magic proxy, 2=browser-wallet proxy, 3=deposit wallet (POLY_1271, required for new accounts).
+# Leave empty to auto-detect (picks 2, which new accounts reject with "maker address not allowed").
+SIGNATURE_TYPE=3
+# true = simulate only (no real orders). Set to false to go live.
+DRY_RUN=false

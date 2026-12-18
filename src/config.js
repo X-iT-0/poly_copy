@@ -1,5 +1,7 @@
 // Must be first: populates process.env from .env before anything reads it.
 import "./env.js";
+// Then route outbound HTTP through PROXY_URL, if set, before any request goes out.
+import "./proxy.js";
 
 function req(name) {
     const v = process.env[name];
@@ -52,18 +54,21 @@ function percentFor(copyTiers, copyPercent, usd) {
     return copyTiers[copyTiers.length - 1].percent;
 }
 
-function makeSizing(copyTiers, copyPercent, finalPercent) {
+function makeSizing(copyTiers, copyPercent, finalPercent, sharePercent = 100) {
     if (copyPercent <= 0) throw new Error("COPY_PERCENT must be > 0");
     if (finalPercent <= 0) throw new Error("FINAL_PERCENT must be > 0");
+    if (!(sharePercent > 0)) throw new Error("SHARE_PERCENT must be > 0");
     return {
         copyTiers,
         copyPercent,
         finalPercent,
+        sharePercent,
         percentFor: (usd) => percentFor(copyTiers, copyPercent, usd),
     };
 }
 
 function describeSizing(s) {
+    if (s.sizeMode === "shares") return `share ratio ${s.sharePercent}% of target shares`;
     const tiers = s.copyTiers
         ? "tiers " + s.copyTiers.map((t) => `<=$${t.maxUsd}:${t.percent}%`).join(" ")
         : `flat ${s.copyPercent}%`;
@@ -114,12 +119,15 @@ function loadTargets(defaultSizing) {
             const finalPercent = envIsSet(`TARGET_${i}_FINAL_PERCENT`)
                 ? num(`TARGET_${i}_FINAL_PERCENT`, defaultSizing.finalPercent)
                 : defaultSizing.finalPercent;
+            const sharePercent = envIsSet(`TARGET_${i}_SHARE_PERCENT`)
+                ? num(`TARGET_${i}_SHARE_PERCENT`, defaultSizing.sharePercent)
+                : defaultSizing.sharePercent;
             const minSharePrice = num(`TARGET_${i}_PRICE_MIN`, 0);
             const maxSharePrice = num(`TARGET_${i}_PRICE_MAX`, 1);
             if (minSharePrice >= maxSharePrice) {
                 throw new Error(`TARGET_${i}_PRICE_MIN must be < TARGET_${i}_PRICE_MAX`);
             }
-            const sizing = makeSizing(copyTiers, copyPercent, finalPercent);
+            const sizing = { ...makeSizing(copyTiers, copyPercent, finalPercent, sharePercent), sizeMode: defaultSizing.sizeMode };
             return {
                 index: i,
                 address,
@@ -132,11 +140,23 @@ function loadTargets(defaultSizing) {
 }
 
 export function loadConfig() {
-    const defaultSizing = makeSizing(
-        tiers("COPY_TIERS"),
-        num("COPY_PERCENT", 10),
-        num("FINAL_PERCENT", 100)
-    );
+    // One sizing method for live copies, so the methods cannot mix:
+    //   percent = fixed price ratio (% of the target's USD, tiers / final %)
+    //   shares  = fixed share ratio (% of the target's share count)
+    //   fixed   = FIXED_AMOUNT USD per buy (also FIXED=true, the older switch)
+    const fixedFlag = bool("FIXED", false);
+    const sizeMode = (process.env.SIZE_MODE || "").trim().toLowerCase() || (fixedFlag ? "fixed" : "percent");
+    if (!["percent", "shares", "fixed"].includes(sizeMode)) throw new Error("SIZE_MODE must be percent, shares or fixed");
+    if (fixedFlag && sizeMode !== "fixed") throw new Error(`FIXED=true conflicts with SIZE_MODE=${sizeMode}`);
+    const defaultSizing = {
+        ...makeSizing(
+            tiers("COPY_TIERS"),
+            num("COPY_PERCENT", 10),
+            num("FINAL_PERCENT", 100),
+            num("SHARE_PERCENT", 100)
+        ),
+        sizeMode,
+    };
     const targets = loadTargets(defaultSizing);
     const targetAddresses = targets.map((t) => t.address);
     const targetByAddress = new Map(targets.map((t) => [t.address, t]));
@@ -169,8 +189,13 @@ export function loadConfig() {
         percentFor: first.percentFor,
 
         // ---- copy sizing settings ----
+        sizeMode,
         // When true, ignore percent/tiers and always buy FIXED_AMOUNT USD.
-        fixed: bool("FIXED", false),
+        fixed: sizeMode === "fixed",
+        // When true, buy SHARE_PERCENT of the target's shares (SIZE_MODE=shares).
+        byShares: sizeMode === "shares",
+        // Share mode: smaller copies are bumped up to this many shares.
+        minShares: num("MIN_SHARES", 5),
         fixedAmount: num("FIXED_AMOUNT", 1),
         // Ignore target buys smaller than this many USD (only when COPY_SMALL_BUYS=false).
         minTargetBuyUsd: num("MIN_TARGET_BUY_USD", 1),
@@ -248,6 +273,7 @@ export function loadConfig() {
     };
 
     if (cfg.fixed && cfg.fixedAmount < 1) throw new Error("FIXED_AMOUNT must be >= 1 (CLOB minimum)");
+    if (!(cfg.minShares > 0)) throw new Error("MIN_SHARES must be > 0");
     if (cfg.minPositionUsd < 1) cfg.minPositionUsd = 1; // CLOB minimum market order is $1
     if (cfg.minPositionUsd > cfg.maxPositionUsd) throw new Error("MIN_POSITION_USD must be <= MAX_POSITION_USD");
     if (!["proportional", "full"].includes(cfg.sellMode)) throw new Error("SELL_MODE must be proportional or full");

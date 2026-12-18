@@ -7,8 +7,9 @@ import { createWalletClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { polygon } from "viem/chains";
 import { fmt } from "./logger.js";
-import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
+import { fetchBook, walkBuy, walkBuyShares, walkSell } from "./orderbook.js";
 import { takerFee } from "./fees.js";
+import { proxyUrl, proxyLabel } from "./proxy.js";
 
 // The CLOB rejects resting (GTC) orders below this size: "Size (1.25) lower
 // than the minimum: 5". Market/FAK orders are bound by $1 notional instead, so
@@ -104,10 +105,11 @@ export class Executor {
         this._l2Address = account.address;
         this._orderUrl = `${this.cfg.clobHost}/order`;
         this.log.info(`CLOB API key ready: ${creds.key}`);
+        if (proxyUrl) this.log.info(`HTTP via proxy ${proxyLabel}`);
 
         try {
             const undici = await import("undici");
-            this._clobDispatcher = new undici.Agent({
+            const agentOpts = {
                 keepAliveTimeout: 30_000,
                 keepAliveMaxTimeout: 60_000,
                 // Buys fire in parallel across targets; 2 sockets made a burst
@@ -115,7 +117,10 @@ export class Executor {
                 connections: 4,
                 pipelining: 1,
                 connect: { timeout: 3_000 },
-            });
+            };
+            this._clobDispatcher = proxyUrl
+                ? new undici.ProxyAgent({ ...agentOpts, uri: proxyUrl })
+                : new undici.Agent(agentOpts);
             this._clobFetch = (url, opts) => undici.fetch(url, { ...opts, dispatcher: this._clobDispatcher });
         } catch { /* Node fetch fallback */ }
 
@@ -351,6 +356,28 @@ export class Executor {
     }
 
     /**
+     * Sign a share-sized BUY at a limit price, posted as FAK: the exchange
+     * fills up to `size` shares at `price` or better and kills the rest. A
+     * market order cannot do this, because it is sized in USD and buys more
+     * shares whenever the book is cheaper than the limit.
+     */
+    async _signLimitFak(tokenId, size, price, tick, negRisk, orderVersion) {
+        const clob = this._clob();
+        const version = orderVersion ?? clob.cachedVersion ?? await clob.resolveVersion();
+        if (version === 3) negRisk = false;
+        /** @type {any} */
+        const orderToSign = { tokenID: tokenId, side: Side.BUY, price, size };
+        if (version === 1) {
+            orderToSign.feeRateBps = clob.feeRates[tokenId] ?? 0;
+        }
+        return clob.orderBuilder.buildOrder(
+            orderToSign,
+            { tickSize: this._tickKey(tick), negRisk: !!negRisk },
+            version,
+        );
+    }
+
+    /**
      * Current + next 5m/15m crypto windows from Gamma, so the first copy of a
      * new candle is sign+POST with no CLOB metadata RTT.
      */
@@ -432,6 +459,24 @@ export class Executor {
     }
 
     /**
+     * Copy a target BUY sized in shares (SIZE_MODE=shares): buy up to `shares`
+     * at no worse than worstPrice. A thin book fills what it has and the rest
+     * is killed, e.g. 70 of 100 wanted shares.
+     */
+    async buyShares(tokenId, shares, worstPrice, refPrice) {
+        this.lastOrderNote = "";
+        const size = Math.floor(shares * 100) / 100;
+        if (size <= 0) {
+            this.lastOrderNote = "buy size rounds to 0 shares";
+            return null;
+        }
+        if (this.cfg.passiveMode && refPrice > 0) {
+            return this._passive(tokenId, Side.BUY, size, refPrice, worstPrice, true);
+        }
+        return this._aggressive(tokenId, Side.BUY, size, worstPrice, null, refPrice, true);
+    }
+
+    /**
      * Copy a target SELL.
      * @param refPrice the price the target sold at; passive mode never sells below it.
      */
@@ -456,7 +501,7 @@ export class Executor {
      *       at that price and work it.
      * SELL: mirror image against the bid.
      */
-    async _passive(tokenId, side, amount, refPrice, worstPrice) {
+    async _passive(tokenId, side, amount, refPrice, worstPrice, byShares = false) {
         const isBuy = side === Side.BUY;
         const meta = this.cfg.dryRun ? { tickSize: "0.01", negRisk: false } : await this._meta(tokenId);
         const tick = Number(this.priceFeed?.get(tokenId)?.tickSize || meta.tickSize);
@@ -481,7 +526,7 @@ export class Executor {
             this.log.info(
                 `Passive ${side}: book ${fmt.cents(quote)}c is at/through target ${fmt.cents(takeLimit)}c - taking now`
             );
-            const fill = await this._aggressive(tokenId, side, amount, takeLimit, meta);
+            const fill = await this._aggressive(tokenId, side, amount, takeLimit, meta, undefined, byShares);
             if (fill) return fill;
             // Race lost (book moved between the WS tick and our POST) - rest instead.
         }
@@ -496,7 +541,8 @@ export class Executor {
         }
         restPrice = this._clampPrice(this._roundToTick(restPrice, tick, isBuy), meta.tickSize);
 
-        const size = isBuy ? this._sizeForUsd(amount, restPrice) : amount;
+        // `amount` is USD for a USD-sized buy, shares otherwise.
+        const size = isBuy && !byShares ? this._sizeForUsd(amount, restPrice) : amount;
         if (size <= 0) {
             this.log.warn(`Passive ${side} skipped: size rounds to 0 at ${fmt.cents(restPrice)}c`);
             return null;
@@ -514,13 +560,13 @@ export class Executor {
             this.log.info(`Passive ${side} (dry run): resting fills are not simulated - treating as unfilled`);
             fill = null;
         } else if (canRest) {
-            fill = await this._restAndWork(tokenId, side, size, restPrice, meta);
+            fill = await this._restAndWork(tokenId, side, size, restPrice, meta, byShares);
         } else {
             this.log.info(
                 `Passive ${side}: ${fmt.shares(size)} shares is under the ${MIN_LIMIT_SHARES}-share resting ` +
                 `minimum - taking at ${fmt.cents(takeLimit)}c instead`
             );
-            fill = await this._aggressive(tokenId, side, amount, takeLimit, meta);
+            fill = await this._aggressive(tokenId, side, amount, takeLimit, meta, undefined, byShares);
         }
         if (fill) return fill;
 
@@ -535,23 +581,24 @@ export class Executor {
             return null;
         }
         this.log.info(`Passive ${side} ${why} - falling back to aggressive up to ${fmt.cents(worstPrice)}c`);
-        return this._aggressive(tokenId, side, amount, worstPrice, meta);
+        return this._aggressive(tokenId, side, amount, worstPrice, meta, undefined, byShares);
     }
 
     /**
      * Post a post-only maker order and work it for cfg.passiveWaitMs, then
      * cancel whatever is left. Returns the portion that actually filled.
      */
-    async _restAndWork(tokenId, side, size, price, meta) {
+    async _restAndWork(tokenId, side, size, price, meta, byShares = false) {
         let resp;
         try {
             // Protocol V2 markets take the asset as positionID, which routes the
             // client to exchangeV3 signing; CTF markets keep the tokenID path.
-            const asset = meta.orderVersion === 3
-                ? { positionID: tokenId }
-                : { tokenID: tokenId };
+            /** @type {import("@polymarket/clob-client-v2").UserOrderV1 | import("@polymarket/clob-client-v2").UserOrderV2} */
+            const order = meta.orderVersion === 3
+                ? { positionID: tokenId, side, price, size }
+                : { tokenID: tokenId, side, price, size };
             resp = await this.client.createAndPostOrder(
-                { ...asset, side, price, size },
+                order,
                 { tickSize: meta.tickSize, negRisk: meta.negRisk },
                 OrderType.GTC,
                 true, // postOnly: reject rather than cross, so we are always the maker
@@ -560,12 +607,12 @@ export class Executor {
             if (this._isCrossingReject(e)) {
                 // Book moved onto our price - that means we can take at it.
                 this.log.info(`Post-only ${side} would cross at ${fmt.cents(price)}c - taking instead`);
-                return this._aggressive(tokenId, side, side === Side.BUY ? size * price : size, price, meta);
+                return this._aggressive(tokenId, side, side === Side.BUY && !byShares ? size * price : size, price, meta, undefined, byShares);
             }
             if (this._isTooSmall(e)) {
                 // Market-specific minimum above our constant - take instead.
                 this.log.info(`Resting ${side} rejected as too small (${e.message}) - taking at ${fmt.cents(price)}c`);
-                return this._aggressive(tokenId, side, side === Side.BUY ? size * price : size, price, meta);
+                return this._aggressive(tokenId, side, side === Side.BUY && !byShares ? size * price : size, price, meta, undefined, byShares);
             }
             // Any other rejection is a rejection, not a crash: log it plainly and
             // let _passive decide whether to fall back.
@@ -691,6 +738,47 @@ export class Executor {
         return size;
     }
 
+    /**
+     * Size and limit for a share-sized FAK buy. The CLOB rejects a marketable
+     * BUY whose USD side (shares x price) has more than 2 decimals, so the
+     * size is rounded down to a whole-cent cost. At a 1c-tick price that is
+     * whole shares at most, but a fine-tick price like 54.37c needs 100-share
+     * steps; then a limit rounded down to 0.1c / 1c is tried too, and the
+     * highest limit that keeps >= 90% of the best size wins. Never below the
+     * $1 order minimum. Returns { size, price }.
+     */
+    _shareBuyOrder(shares, price, tickSize) {
+        const tick = Number(tickSize) > 0 ? Number(tickSize) : 0.01;
+        const want = Math.floor(shares * 100 + 1e-6); // in 1/100 shares
+        const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+        const sizeAt = (p) => {
+            const P = Math.round(p * 10_000); // in 1/10000 $
+            const step = 10_000 / gcd(P, 10_000);
+            return { P, step, s: Math.floor(want / step) * step };
+        };
+        const base = this._roundToTick(price, tick, true);
+        const prices = [base];
+        for (const grid of [0.001, 0.01]) {
+            const ratio = grid / tick;
+            if (grid > tick && Math.abs(ratio - Math.round(ratio)) < 1e-9) {
+                const p = Number((Math.floor(base / grid + 1e-9) * grid).toFixed(6));
+                if (p >= tick && !prices.includes(p)) prices.push(p);
+            }
+        }
+        const opts = prices.map((p) => ({ p, ...sizeAt(p) }));
+        const best = Math.max(...opts.map((o) => o.s));
+        const minUsd = MIN_ORDER_USD * 1e6;
+        let pick = opts.find((o) => o.s > 0 && o.s >= 0.9 * best && o.s * o.P >= minUsd);
+        if (!pick) {
+            // Under $1 at every candidate: bump to the $1 minimum at the
+            // candidate where that overshoots the wanted size least.
+            pick = opts
+                .map((o) => ({ ...o, s: Math.ceil(minUsd / o.P / o.step) * o.step }))
+                .sort((a, b) => a.s - b.s || b.p - a.p)[0];
+        }
+        return { size: pick.s / 100, price: pick.p };
+    }
+
     _roundToTick(price, tick, roundDown) {
         if (!(tick > 0)) return price;
         const steps = roundDown ? Math.floor(price / tick + 1e-9) : Math.ceil(price / tick - 1e-9);
@@ -710,7 +798,7 @@ export class Executor {
     }
 
     /** The original FAK path: sweep the book up to worstPrice. */
-    async _aggressive(tokenId, side, amount, worstPrice, warmMeta, refPrice) {
+    async _aggressive(tokenId, side, amount, worstPrice, warmMeta, refPrice, byShares = false) {
         const isBuy = side === Side.BUY;
 
         // No local pre-check. A WS book snapshot is milliseconds stale on fast
@@ -719,25 +807,25 @@ export class Executor {
         // the exchange decide; a genuine miss comes back as "no orders found
         // to match", which costs one round-trip and nothing else.
 
-        if (this.cfg.dryRun) return this._dryRunFak(tokenId, isBuy, amount, worstPrice);
+        if (this.cfg.dryRun) return this._dryRunFak(tokenId, isBuy, amount, worstPrice, byShares);
         // Never await CLOB meta on the first POST. Prefetch / a prior fill
         // already seeded tick+negRisk; otherwise assume 0.01 / not neg-risk
         // (crypto up/down). A reject retries once with a live fetch.
         const meta = warmMeta || this._hotMeta(tokenId);
         this._ensureMeta(tokenId).catch(() => {});
-        let posted = await this._postSignedFak(tokenId, side, amount, worstPrice, meta, refPrice);
+        let posted = await this._postSignedFak(tokenId, side, amount, worstPrice, meta, refPrice, byShares);
         if (posted.fail && this._isVersionMismatch(posted.error)) {
             // Wrong exchange domain for this market: flip between the global
             // version and exchangeV3 (v2-book markets), remember what worked.
             const flipped = { ...meta, orderVersion: meta.orderVersion === 3 ? undefined : 3 };
             this.log.warn(`Order version mismatch on ${tokenId.slice(0, 10)}.. - retrying as ${flipped.orderVersion ?? "global"}`);
-            posted = await this._postSignedFak(tokenId, side, amount, worstPrice, flipped, refPrice);
+            posted = await this._postSignedFak(tokenId, side, amount, worstPrice, flipped, refPrice, byShares);
             if (!posted.fail) this.metaCache.set(tokenId, flipped);
         } else if (posted.fail && this._isMetaReject(posted.error) && !warmMeta) {
             const fetched = await this._meta(tokenId);
             if (fetched.tickSize !== meta.tickSize || !!fetched.negRisk !== !!meta.negRisk) {
                 posted = await this._postSignedFak(tokenId, side, amount, worstPrice,
-                    { ...fetched, orderVersion: fetched.orderVersion ?? meta.orderVersion }, refPrice);
+                    { ...fetched, orderVersion: fetched.orderVersion ?? meta.orderVersion }, refPrice, byShares);
             }
         }
         if (posted.fill) return posted.fill;
@@ -756,7 +844,7 @@ export class Executor {
      * exchange would match it. Filling at the limit price instead booked every
      * buy at the worst allowed price (99.9c with a wide slippage setting).
      */
-    async _dryRunFak(tokenId, isBuy, amount, worstPrice) {
+    async _dryRunFak(tokenId, isBuy, amount, worstPrice, byShares = false) {
         let book;
         let sched = null;
         let feeError = null;
@@ -772,7 +860,16 @@ export class Executor {
             return null;
         }
         if (feeError) this.log.warn(`Dry run: fee schedule for ${tokenId.slice(0, 10)}.. unavailable (${feeError}), no fee charged`);
-        const fill = isBuy ? walkBuy(book, amount, worstPrice) : walkSell(book, amount, worstPrice);
+        if (isBuy && byShares) {
+            const o = this._shareBuyOrder(amount, worstPrice, this.priceFeed?.get(tokenId)?.tickSize);
+            if (o.size !== amount || o.price !== worstPrice) {
+                this.log.info(`Dry-run buy: ${fmt.shares(amount)} sh <= ${fmt.cents(worstPrice)}c sent as ${fmt.shares(o.size)} sh <= ${fmt.cents(o.price)}c (whole-cent cost)`);
+            }
+            amount = o.size;
+            worstPrice = o.price;
+        }
+        const fill = !isBuy ? walkSell(book, amount, worstPrice)
+            : byShares ? walkBuyShares(book, amount, worstPrice) : walkBuy(book, amount, worstPrice);
         if (!(fill.shares > 0)) {
             const best = fill.bestPrice != null ? `${fmt.cents(fill.bestPrice)}c` : "empty book";
             this.lastOrderNote = `no liquidity within ${fmt.cents(worstPrice)}c limit (best ${best}, dry run)`;
@@ -780,7 +877,7 @@ export class Executor {
         }
         if (fill.partial) {
             this.log.info(
-                `Dry-run ${isBuy ? "buy" : "sell"} partial: ${isBuy ? `$${fmt.usd(fill.usd)} of $${fmt.usd(amount)}` : `${fmt.shares(fill.shares)} of ${fmt.shares(amount)} shares`} ` +
+                `Dry-run ${isBuy ? "buy" : "sell"} partial: ${isBuy && !byShares ? `$${fmt.usd(fill.usd)} of $${fmt.usd(amount)}` : `${fmt.shares(fill.shares)} of ${fmt.shares(amount)} shares`} ` +
                 `within ${fmt.cents(worstPrice)}c`
             );
         }
@@ -808,16 +905,28 @@ export class Executor {
         };
     }
 
-    async _postSignedFak(tokenId, side, amount, worstPrice, meta, refPrice) {
+    async _postSignedFak(tokenId, side, amount, worstPrice, meta, refPrice, byShares = false) {
         this._primeClientMeta(tokenId, meta, this.condIds.get(tokenId));
         const tick = this.priceFeed?.get(tokenId)?.tickSize || meta.tickSize;
-        const price = this._clampPrice(worstPrice, tick);
+        let price = this._clampPrice(worstPrice, tick);
         try {
             const t0 = Date.now();
-            const signed = await this._signMarketOrder(tokenId, side, amount, price, tick, meta.negRisk, meta.orderVersion);
+            let signed;
+            let requested = amount;
+            if (side === Side.BUY && byShares) {
+                const o = this._shareBuyOrder(amount, price, tick);
+                if (o.size !== amount || o.price !== price) {
+                    this.log.info(`Buy ${fmt.shares(amount)} sh <= ${fmt.cents(price)}c sent as ${fmt.shares(o.size)} sh <= ${fmt.cents(o.price)}c (whole-cent cost)`);
+                }
+                price = o.price;
+                signed = await this._signLimitFak(tokenId, o.size, price, tick, meta.negRisk, meta.orderVersion);
+                requested = o.size * price; // USD fallback if the reply omits amounts
+            } else {
+                signed = await this._signMarketOrder(tokenId, side, amount, price, tick, meta.negRisk, meta.orderVersion);
+            }
             const signedAt = Date.now();
             const resp = await this._postFast(signed, OrderType.FAK);
-            const fill = this._parseFill(resp, side, amount, price, refPrice);
+            const fill = this._parseFill(resp, side, requested, price, refPrice);
             if (fill) {
                 fill.signMs = signedAt - t0;
                 fill.postMs = Date.now() - signedAt;

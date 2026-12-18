@@ -131,6 +131,8 @@ function onTargetTrade(t) {
     t.n = sizing?.index;
     if (cfg.fixed) {
         t.copyLabel = `$${fmt.usd(cfg.fixedAmount)}`;
+    } else if (cfg.byShares && sizing) {
+        t.copyLabel = `${sizing.sharePercent}% sh`;
     } else if (sizing) {
         const p = sizing.percentFor(t.usdSize);
         t.copyPct = sizing.finalPercent !== 100 ? p * (sizing.finalPercent / 100) : p;
@@ -194,6 +196,8 @@ async function copyBuy(t) {
 
     lastBuyAt.set(t.asset, Date.now());
 
+    if (cfg.byShares) return copyBuyShares(t, sizing, maxSharePrice, isSmall);
+
     let usd;
     if (cfg.fixed) {
         usd = cfg.fixedAmount;
@@ -256,6 +260,62 @@ async function copyBuy(t) {
     const rec = book.recordBuy(t, fill.shares, fill.usd, fill.priceAvg);
     if (cfg.fixed) book.noteCopiedTargetBuy(t.target, t.asset, t.usdSize);
     // Logs + Telegram + fill confirm never sit on the next FAK.
+    setImmediate(() => reportCopy("BUY", t, fill, rec, copyNote));
+}
+
+/**
+ * SIZE_MODE=shares: buy SHARE_PERCENT of the target's shares (at least
+ * MIN_SHARES) with a FAK limit at target price + slippage. A thin book fills
+ * what it has inside the limit; the rest is killed. MAX_POSITION_USD still
+ * caps the spend, reserved at the limit price (the most it can cost).
+ */
+async function copyBuyShares(t, sizing, maxSharePrice, isSmall) {
+    const worstPrice = Math.min(0.999, maxSharePrice, t.price + cfg.maxSlippageCents / 100);
+    const ratioShares = (t.size || 0) * (sizing.sharePercent / 100);
+    let shares = Math.max(cfg.minShares, ratioShares);
+    const wantUsd = shares * worstPrice;
+
+    const committed = book.committedUsd(t.asset);
+    const taken = book.takeBuyUsd(t.asset, wantUsd, cfg.maxPositionUsd, 1); // CLOB minimum order is $1
+    if (!(taken > 0)) {
+        skipCopy(t, `position already $${fmt.usd(committed)} / max $${fmt.usd(cfg.maxPositionUsd)}`);
+        return;
+    }
+    if (taken < wantUsd - 1e-9) shares = taken / worstPrice;
+    shares = Math.floor(shares * 100) / 100;
+    fillSeen.markCopied(t);
+
+    const bumpNote = ratioShares < cfg.minShares ? ` (bumped to min ${fmt.shares(cfg.minShares)} sh)` : isSmall ? " (dust)" : "";
+    const capNote = taken < wantUsd - 1e-9 ? ` (capped at $${fmt.usd(taken)} by MAX_POSITION_USD)` : "";
+    const copyNote =
+        `Copying ${shortAddr(t.target)} ${sizing.sharePercent}% of ${fmt.shares(t.size)} sh ` +
+        `-> ${fmt.shares(shares)} sh${bumpNote}${capNote} | FAK <= ${fmt.cents(worstPrice)}c`;
+    let fill;
+    try {
+        t.orderAt = Date.now();
+        execLog.order(t, { at: t.orderAt, limit: worstPrice, wantShares: shares });
+        fill = await executor.buyShares(t.asset, shares, worstPrice, t.price);
+    } catch (e) {
+        book.releaseBuyUsd(t.asset, taken);
+        log.info(targetLine(t));
+        log.info(`${copyNote}${lagNote(t)}`);
+        throw e;
+    }
+    book.releaseBuyUsd(t.asset, taken);
+    if (!fill) {
+        setImmediate(() => {
+            log.info(targetLine(t));
+            log.info(`${copyNote}${lagNote(t)}`);
+            skipCopy(t, executor.lastOrderNote || "buy did not fill");
+        });
+        return;
+    }
+    if (fill.tentative) {
+        setImmediate(() => finalizeTentative("BUY", t, fill, copyNote));
+        return;
+    }
+    t.filledAt = fill.repliedAt || Date.now();
+    const rec = book.recordBuy(t, fill.shares, fill.usd, fill.priceAvg);
     setImmediate(() => reportCopy("BUY", t, fill, rec, copyNote));
 }
 
@@ -533,7 +593,9 @@ async function main() {
     for (const t of cfg.targets) {
         const sizing = cfg.fixed
             ? `fixed $${cfg.fixedAmount} per buy`
-            : `${t.describe()} | position $${cfg.minPositionUsd}-$${cfg.maxPositionUsd}`;
+            : cfg.byShares
+                ? `${t.describe()} | min ${cfg.minShares} sh | position max $${cfg.maxPositionUsd}`
+                : `${t.describe()} | position $${cfg.minPositionUsd}-$${cfg.maxPositionUsd}`;
         log.info(`  target ${t.index} ${t.address} | ${sizing} | price ${fmt.cents(t.minSharePrice)}c-${fmt.cents(t.maxSharePrice)}c`);
     }
     let sellMode = cfg.sellMode;

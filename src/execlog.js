@@ -100,13 +100,13 @@ export function settleExec(x, fill, book = null) {
     }
     let partial = fill.partial;
     if (partial == null) {
-        partial = x.side === "BUY"
-            ? c.wantUsd != null && c.usd < c.wantUsd - 0.02
+        partial = x.side === "BUY" && c.wantUsd != null
+            ? c.usd < c.wantUsd - 0.02
             : c.wantShares != null && c.shares < c.wantShares - 0.02;
     }
     c.status = c.shares <= EPS ? "failed" : partial ? "partial" : "filled";
     if (c.status === "partial") {
-        c.reason = x.side === "BUY"
+        c.reason = x.side === "BUY" && c.wantUsd != null
             ? `filled $${c.usd.toFixed(2)} of $${Number(c.wantUsd).toFixed(2)}`
             : `filled ${c.shares.toFixed(2)} of ${Number(c.wantShares).toFixed(2)} shares`;
     }

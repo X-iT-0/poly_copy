@@ -48,6 +48,29 @@ export function walkBuy(book, usd, worstPrice) {
     return result(shares, spent, walk, book.asks[0]?.price ?? null, left > 0.005);
 }
 
+/**
+ * Simulated FAK buy sized in shares: take up to `shares` from asks priced at or
+ * below `worstPrice`, spending no more than `maxUsd`. Whatever the book cannot
+ * cover inside the limit is killed, so a thin book gives a partial fill.
+ */
+export function walkBuyShares(book, shares, worstPrice, maxUsd = Infinity) {
+    let left = shares;
+    let budget = maxUsd;
+    let got = 0;
+    let spent = 0;
+    const walk = [];
+    for (const l of book.asks) {
+        if (left <= EPS || budget <= EPS || l.price > worstPrice + EPS) break;
+        const take = Math.min(left, l.size, budget / l.price);
+        got += take;
+        spent += take * l.price;
+        left -= take;
+        budget -= take * l.price;
+        walk.push([l.price, take]);
+    }
+    return result(got, spent, walk, book.asks[0]?.price ?? null, left > 0.005);
+}
+
 /** Simulated FAK sell: hit bids at or above `worstPrice` for up to `shares`. */
 export function walkSell(book, shares, worstPrice) {
     let left = shares;

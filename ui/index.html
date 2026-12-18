@@ -39,6 +39,7 @@ header h1 { font-size: 17px; margin: 0; letter-spacing: .3px; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.danger { color: var(--down); }
 .btn.sm { padding: 3px 9px; font-size: 12px; }
+a.btn { color: inherit; text-decoration: none; }
 
 main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
@@ -59,6 +60,13 @@ main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
 section.detail { margin-top: 22px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
 .detail-head { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .detail-head h2 { margin: 0; font-size: 16px; }
+.addr-line { display: inline-flex; align-items: center; gap: 4px; }
+.addr-link { color: var(--muted); text-decoration: none; border-bottom: 1px dashed transparent; }
+.addr-link:hover { color: var(--accent); border-bottom-color: currentColor; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0;
+  border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.icon-btn:hover { background: var(--panel2); color: var(--text); }
+.icon-btn.done { color: var(--up); }
 .tabs { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); overflow-x: auto; }
 .tab { padding: 10px 14px; border: 0; background: none; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; }
 .tab.on { color: var(--text); border-bottom-color: var(--accent); }
@@ -82,11 +90,34 @@ a { color: var(--accent); text-decoration: none; }
 .k-buy { color: var(--accent); } .k-sell { color: var(--up); } .k-resolve { color: var(--up); }
 .k-skip { color: var(--warn); } .k-error { color: var(--down); } .k-info { color: var(--muted); }
 
-form.settings { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px 18px; padding: 16px; }
+form.settings { display: flex; flex-direction: column; gap: 20px; padding: 16px; }
+.sec h4 { margin: 0 0 10px; font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .5px;
+  padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.sec .row { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px 16px; }
+label.f.wide { grid-column: span 2; }
+.inp { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.inp:focus-within { border-color: var(--accent); }
+label.f .inp input { border: 0; border-radius: 0; background: transparent; flex: 1; min-width: 0; }
+.inp .u { display: flex; align-items: center; padding: 0 9px; font-size: 12px; color: var(--muted); border-left: 1px solid var(--line); white-space: nowrap; }
+.methods { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.method { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 12px;
+  cursor: pointer; opacity: .5; transition: opacity .15s, border-color .15s; }
+.method:hover { opacity: .75; }
+.method.on { opacity: 1; cursor: default; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.method .mh { display: flex; gap: 9px; align-items: flex-start; cursor: pointer; }
+.method .mh input { margin-top: 3px; accent-color: var(--accent); }
+.method .mh b { display: block; font-size: 13.5px; color: var(--text); }
+.method .mh small { font-size: 11.5px; color: var(--muted); }
+.method .mf { display: flex; flex-direction: column; gap: 10px; }
+.method:not(.on) .mf { pointer-events: none; }
+.example { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
+.example b { color: var(--text); }
 label.f { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 label.f input, label.f select { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; font-size: 14px; }
 label.f input:focus, label.f select:focus { outline: none; border-color: var(--accent); }
 label.f em { font-style: normal; font-size: 11px; opacity: .8; }
+label.f input:disabled { cursor: not-allowed; }
 .formfoot { grid-column: 1 / -1; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .err { color: var(--down); font-size: 13px; }
 
@@ -187,26 +218,43 @@ function feeLine(x) {
 const slipTxt = (c) => c == null ? "—" : (c >= 0 ? "+" : "") + c.toFixed(2) + "¢";
 const dur = (ms) => { if (ms == null || ms < 0) return "—"; const s = Math.round(ms / 1000); if (s < 60) return s + "s"; const m = Math.floor(s / 60); if (m < 60) return m + "m " + (s % 60) + "s"; return Math.floor(m / 60) + "h " + (m % 60) + "m"; };
 
-const FIELDS = [
-  ["name", "Name", "text", ""],
-  ["address", "Target wallet", "text", "0x… address to copy"],
-  ["capital", "Deposit (USD)", "number", "Raise to deposit, lower to withdraw", "1"],
-  ["delayMs", "Copy delay (ms)", "number", "Wait after target fill before copying", "50"],
-  ["sizeMode", "Sizing", "select", "", null, [["percent", "% of target trade"], ["fixed", "Fixed USD per trade"]]],
-  ["copyPercent", "Copy %", "number", "Used when sizing = %", "0.1"],
-  ["fixedUsd", "Fixed amount (USD)", "number", "Used when sizing = fixed", "1"],
-  ["minTradeUsd", "Min per trade (USD)", "number", "Smaller copies are bumped up (≥ $1)", "1"],
-  ["maxTradeUsd", "Max per trade (USD)", "number", "0 = no cap", "1"],
-  ["maxPositionUsd", "Max per market (USD)", "number", "0 = no cap", "1"],
-  ["maxSlippageCents", "Max slippage (¢)", "number", "Worse than target price; beyond = no fill", "0.1"],
-  ["priceMin", "Min share price", "number", "0 – 1", "0.01"],
-  ["priceMax", "Max share price", "number", "0 – 1", "0.01"],
-  ["sellMode", "Sell mode", "select", "", null, [["proportional", "Proportional to target"], ["full", "Close fully on any sell"]]],
-  ["feeMode", "Fees", "select", "Polymarket: shares × rate × p × (1−p), rate per market", null,
-    [["polymarket", "Polymarket taker fee"], ["off", "No fees"]]],
+// Settings form. Units sit in the input's suffix; share prices are shown in
+// cents and stored 0-1 (scale). Sizing methods are cards: only the selected
+// one is editable, and locked fields are never sent.
+const F = {
+  name: { label: "Name" },
+  address: { label: "Target wallet", hint: "0x… address to copy", wide: true, mono: true },
+  capital: { label: "Deposit", unit: "$", step: "1", hint: "Raise to deposit, lower to withdraw" },
+  delayMs: { label: "Copy delay", unit: "ms", step: "50", hint: "Wait after the target's fill" },
+  copyPercent: { label: "Ratio", unit: "% of $", step: "0.1", hint: "100 = 1:1" },
+  minTradeUsd: { label: "Min per trade", unit: "$", step: "1", hint: "Smaller copies are bumped up (≥ $1)" },
+  sharePercent: { label: "Ratio", unit: "% of sh", step: "0.1", hint: "50 = 1:2" },
+  minTradeShares: { label: "Min per trade", unit: "sh", step: "1", hint: "Smaller copies are bumped up" },
+  fixedUsd: { label: "Amount per trade", unit: "$", step: "1", hint: "≥ $1" },
+  maxTradeUsd: { label: "Max per trade", unit: "$", step: "1", hint: "0 = no cap" },
+  maxPositionUsd: { label: "Max per market", unit: "$", step: "1", hint: "0 = no cap" },
+  maxSlippageCents: { label: "Max slippage", unit: "¢", step: "0.1", hint: "Past the target's price; beyond = no fill" },
+  priceMin: { label: "Min share price", unit: "¢", step: "0.1", scale: 100, hint: "Skip target buys below" },
+  priceMax: { label: "Max share price", unit: "¢", step: "0.1", scale: 100, hint: "Skip buys above; also caps our limit" },
+  sellMode: { label: "Sell mode", opts: [["proportional", "Proportional to target"], ["full", "Close fully on any sell"]] },
+  feeMode: { label: "Fees", hint: "Polymarket: shares × rate × p × (1−p), rate per market",
+    opts: [["polymarket", "Polymarket taker fee"], ["off", "No fees"]] },
+};
+const METHODS = [
+  { mode: "percent", title: "Fixed price ratio", desc: "Copy a % of the target's USD", fields: ["copyPercent", "minTradeUsd"] },
+  { mode: "shares", title: "Fixed share ratio", desc: "Copy a % of the target's shares", fields: ["sharePercent", "minTradeShares"] },
+  { mode: "fixed", title: "Fixed amount", desc: "Same USD on every buy", fields: ["fixedUsd"] },
 ];
-const DEFAULTS = { name: "", address: "", capital: 20000, delayMs: 0, sizeMode: "percent", copyPercent: 100, fixedUsd: 10,
-  minTradeUsd: 1, maxTradeUsd: 0, maxPositionUsd: 0, maxSlippageCents: 2, priceMin: 0, priceMax: 1, sellMode: "proportional", feeMode: "polymarket" };
+const SECTIONS = [
+  ["Wallet", ["name", "address", "capital", "delayMs"]],
+  ["Buy sizing", null],
+  ["Limits", ["maxTradeUsd", "maxPositionUsd", "maxSlippageCents", "priceMin", "priceMax"]],
+  ["Exits & fees", ["sellMode", "feeMode"]],
+];
+const methodOf = (k) => METHODS.find((m) => m.fields.includes(k));
+const sizeLocked = (k, mode) => { const m = methodOf(k); return !!m && m.mode !== mode; };
+const DEFAULTS = { name: "", address: "", capital: 20000, delayMs: 0, sizeMode: "percent", copyPercent: 100, sharePercent: 100,
+  minTradeShares: 5, fixedUsd: 10, minTradeUsd: 1, maxTradeUsd: 0, maxPositionUsd: 0, maxSlippageCents: 2, priceMin: 0, priceMax: 1, sellMode: "proportional", feeMode: "polymarket" };
 
 let state = { wallets: [], status: null };
 let detail = null;
@@ -302,7 +350,7 @@ function renderCards() {
       <div class="foot">
         <button class="btn sm" data-act="${w.running ? "pause" : "start"}" data-id="${w.id}">${w.running ? "Pause" : "Start"}</button>
         <span class="pill">delay ${s.delayMs} ms</span>
-        <span class="pill">${s.sizeMode === "fixed" ? usd(s.fixedUsd) : s.copyPercent + "%"}</span>
+        <span class="pill">${s.sizeMode === "fixed" ? usd(s.fixedUsd) : s.sizeMode === "shares" ? s.sharePercent + "% sh" : s.copyPercent + "%"}</span>
         ${fills}
         ${pend}
       </div>
@@ -318,7 +366,12 @@ function renderDetail() {
   const s = w.settings;
   $("#dHead").innerHTML = `
     <h2>${esc(s.name)}</h2>
-    <span class="mono muted">${esc(s.address)}</span>
+    <span class="addr-line">
+      <a class="mono addr-link" href="https://future.news/address/${encodeURIComponent(String(s.address).toLowerCase())}" target="_blank" rel="noopener noreferrer" title="Open on future.news">${esc(s.address)}</a>
+      <button class="icon-btn" data-act="copy" data-addr="${esc(s.address)}" title="Copy address" aria-label="Copy address">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+      </button>
+    </span>
     <span class="pill ${w.running ? "run" : "paused"}">${w.running ? "Running" : "Paused"}</span>
     <span class="mono">Equity <b>${usd(w.equity)}</b></span>
     <span class="mono">PnL <b class="${cls(w.pnl)}">${pnl(w.pnl)}</b></span>
@@ -336,10 +389,12 @@ function renderDetail() {
     pane.innerHTML = `<form class="settings" id="setForm">${formFields(s)}
       <div class="formfoot">
         <button class="btn primary" type="submit">Save settings</button>
+        <span class="err" id="setErr"></span>
+        <span style="margin-left:auto"></span>
         <button class="btn" type="button" data-act="reset" data-id="${w.id}">Reset history</button>
         <button class="btn danger" type="button" data-act="delete" data-id="${w.id}">Delete wallet</button>
-        <span class="err" id="setErr"></span>
       </div></form>`;
+    applyMode($("#setForm"));
     return;
   }
   pane.dataset.for = tab;
@@ -378,36 +433,35 @@ function execTable(d) {
     const cmp = buy ? "≤" : "≥";
     const best = (b) => cents(buy ? b.bestAsk : b.bestBid);
     const slip = slipOf(x);
-    const fillPct = buy ? (c.wantUsd ? (c.usd / c.wantUsd) * 100 : null) : (c.wantShares ? (c.shares / c.wantShares) * 100 : null);
+    const fillPct = buy && c.wantUsd ? (c.usd / c.wantUsd) * 100 : (c.wantShares ? (c.shares / c.wantShares) * 100 : null);
     const lag = c.at && t.rxAt && c.shares > 0 ? c.at - t.rxAt : null;
     const tBook = t.book ? `${best(t.book)} · ${sh(t.book.within.shares)} sh ${cmp}${cents(t.price)}` : t.bookErr ? `<span class="down">error</span>` : "…";
     const cBook = c.book ? `${best(c.book)} · ${sh(c.book.within.shares)} sh ${cmp}${cents(c.limit)}` : c.bookErr ? `<span class="down">error</span>` : c.orderAt ? "…" : "—";
-    const got = c.shares > 0
-      ? `${cents(c.priceAvg)} · ${sh(c.shares)} sh · ${usd(c.usd)}${feeOf(c)}`
-      : `<span class="muted" title="${esc(c.reason || "")}">${esc(trunc(c.reason, 38) || "—")}</span>`;
+    const got = c.shares > 0;
+    // Filled: status, plus how much of the wanted size when partial, or why when nothing filled.
+    const why = !got && c.reason ? ` <span class="muted" title="${esc(c.reason)}">${esc(trunc(c.reason, 34))}</span>` : "";
+    const part = c.status === "partial" && fillPct != null ? ` <span class="muted">${Math.round(fillPct)}%</span>` : "";
     return `<tr class="exec" data-exec="${x.id}">
       <td class="mono">${time(t.rxAt)}</td>
       <td><b class="${buy ? "" : "up"}">${x.side}</b></td>
       <td><span class="mkt" title="${esc(x.title || x.slug)}">${esc(x.slug)}</span> <b>${esc(x.outcome)}</b></td>
-      <td class="mono r">${cents(t.price)} · ${sh(t.shares)} sh · ${usd(t.usd)}</td>
+      <td class="mono">${pair(cents(t.price), got ? cents(c.priceAvg) : "—")}${slipSpan(slip)}</td>
+      <td class="mono">${pair(sh(t.shares), got ? sh(c.shares) : "—")}</td>
+      <td class="mono">${pair(usd(t.usd), got ? usd(c.usd) : "—")}${got ? feeOf(c) : ""}</td>
+      <td>${stTag(c.status)}${part}${why}</td>
       <td class="mono r">${tBook}</td>
-      <td>${stTag(c.status)}</td>
-      <td class="mono r">${got}</td>
       <td class="mono r">${cBook}</td>
-      <td class="mono r ${slip > 0.05 ? "down" : slip < -0.05 ? "up" : "muted"}">${slip == null ? "—" : signed(slip, (v) => v.toFixed(1) + "¢")}</td>
-      <td class="mono r">${fillPct == null ? "—" : Math.round(fillPct) + "%"}</td>
       <td class="mono r">${lag == null ? "—" : lag + " ms"}</td>
     </tr>${expanded.has("x:" + x.id) ? execDetail(x) : ""}`;
   }).join("");
   return head + `<table><thead><tr>
     <th>Detected</th><th>Side</th><th>Market</th>
-    <th class="r" title="The target's own fill from the feed">Target fill</th>
+    <th title="Fill price: target / ours (the sell price on SELL rows), then our slippage per share; positive = worse than the target">Bid price</th>
+    <th title="Shares: target / ours">Shares</th>
+    <th title="USD: target / ours">USD</th>
+    <th title="Our copy's status; partial shows how much of the wanted size filled">Filled</th>
     <th class="r" title="Book fetched when the fill was detected: best price and size left at the target's price or better">Target-time book</th>
-    <th>My copy</th>
-    <th class="r" title="What our copy really got">My fill</th>
     <th class="r" title="Book our copy executed against: best price and size inside our limit">My-time book</th>
-    <th class="r" title="Per share, positive = worse than the target">Slip</th>
-    <th class="r" title="Share of the wanted size that filled">Fill</th>
     <th class="r" title="Fill time minus detection time">Lag</th>
   </tr></thead><tbody>${rows}</tbody></table>`;
 }
@@ -457,12 +511,12 @@ function execDetail(x) {
       Difference: <b class="${slip > 0.05 ? "down" : slip < -0.05 ? "up" : ""}">${signed(slip, (v) => v.toFixed(2) + "¢")}</b> per share
       (${pct((slip / (t.price * 100)) * 100)}) · shares ${signed(c.shares - t.shares, sh)} · USD ${signed(c.usd - t.usd, (v) => usd(v))}
       ${c.at && t.rxAt ? ` · filled ${rel(c.at, t.rxAt)} after detection` : ""}</div>`;
-  return `<tr class="legs"><td colspan="11"><div class="cmp">${target}${mine}${diff}</div></td></tr>`;
+  return `<tr class="legs"><td colspan="10"><div class="cmp">${target}${mine}${diff}</div></td></tr>`;
 }
 
 function copiesTable(d) {
   const pending = d.pending.map((p) => `<tr><td><span class="tag" style="color:var(--warn)">WAIT</span></td>
-    <td colspan="10"><span class="mkt">${esc(p.slug)} : ${esc(p.outcome)}</span> — ${p.side} at target ${cents(p.targetPrice)}, fires in ${Math.max(0, p.dueAt - state.now)} ms</td></tr>`).join("");
+    <td colspan="11"><span class="mkt">${esc(p.slug)} : ${esc(p.outcome)}</span> — ${p.side} at target ${cents(p.targetPrice)}, fires in ${Math.max(0, p.dueAt - state.now)} ms</td></tr>`).join("");
   if (!d.copies.length && !pending) return `<p class="muted" style="padding:16px">No copies yet. When the target trades, each copy appears here and is settled when the target exits or the market resolves.</p>`;
   const marks = new Map(d.open.map((o) => [o.copyId, o]));
   const orders = buyOrdersByCopy(d);
@@ -485,8 +539,9 @@ function copiesTable(d) {
       <td>${tag}</td>
       <td><span class="mkt" title="${esc(c.title || c.slug)}">${esc(c.slug)}</span> <b>${esc(c.outcome)}</b> ${link}</td>
       <td class="mono">${dateTime(c.openedAt)}</td>
-      <td class="mono">${e.target}</td>
-      <td class="mono">${e.ours}</td>
+      <td class="mono">${e.price}</td>
+      <td class="mono">${e.shares}</td>
+      <td>${e.filled}</td>
       <td class="mono r">${usd(cost)}</td>
       <td class="mono r">${c.status === "open" ? (o?.mark != null ? cents(o.mark) + " <span class=muted>bid</span>" : "—") : cents(exit)}</td>
       <td class="mono r">${avgLag == null ? "—" : Math.round(avgLag) + " ms"}</td>
@@ -496,8 +551,9 @@ function copiesTable(d) {
     </tr>${open ? legsRow(c, orders.get(c.id)) : ""}`;
   }).join("");
   return `<table><thead><tr><th>Status</th><th>Market</th><th>Opened</th>
-    <th title="Target's average buy price, its order-book depth at the first buy, and its buy orders">Target entry</th>
-    <th title="Our average buy price vs the target, the book our first buy executed against, and our buy orders">Our entry</th><th class="r">Cost</th>
+    <th title="Average buy price: target / ours, and our difference in cents">Bid price</th>
+    <th title="Shares bought: target / ours">Shares</th>
+    <th title="How many of the target's buys we copied (click the row for each order and its book)">Filled</th><th class="r">Cost</th>
     <th class="r">Exit</th><th class="r">Lag</th><th class="r">Result</th><th class="r">ROI</th><th class="r">Held</th></tr></thead>
     <tbody>${pending}${rows}</tbody></table>`;
 }
@@ -521,29 +577,36 @@ const avgPx = (rows) => {
 const bookLine = (b, side, px) => !b ? `<span class="muted" style="font-size:11.5px">book —</span>`
   : `<span class="muted" style="font-size:11.5px">book ${cents(side === "BUY" ? b.bestAsk : b.bestBid)} ${side === "BUY" ? "ask" : "bid"} · ${sh(b.within.shares)} sh ${side === "BUY" ? "≤" : "≥"}${cents(px)}</span>`;
 
-/** Target and our entry cells: avg price · shares · buy orders, plus the real book at the first buy. */
+const slipSpan = (slip) => slip == null ? ""
+  : ` <span class="${slip > 0.05 ? "down" : slip < -0.05 ? "up" : "muted"}">${signed(slip, (v) => v.toFixed(1) + "¢")}</span>`;
+const pair = (a, b) => `${a} <span class="muted">/</span> ${b}`;
+
+/** Copies-table cells, target first and ours second: bid price, shares, and how much filled. */
 function entrySides(c, xs, buys) {
+  let t, o, slip, tag, note;
   if (xs?.length) {
-    const t = avgPx(xs.map((x) => [x.target.shares, x.target.usd]));
+    t = avgPx(xs.map((x) => [x.target.shares, x.target.usd]));
     const filled = xs.filter((x) => x.copy.shares > 0);
-    const o = avgPx(filled.map((x) => [x.copy.shares, x.copy.usd]));
+    o = avgPx(filled.map((x) => [x.copy.shares, x.copy.usd]));
     // Slippage against the target buys we actually copied, not ones we missed.
     const matched = avgPx(filled.map((x) => [x.target.shares, x.target.usd]));
-    const slip = o.price != null && matched.price != null ? (o.price - matched.price) * 100 : null;
-    const firstMine = filled[0] || xs[0];
-    return {
-      target: `${cents(t.price)} · ${sh(t.shares)} sh · ${xs.length} buy${xs.length > 1 ? "s" : ""}<br>${bookLine(xs[0].target.book, "BUY", xs[0].target.price)}`,
-      ours: `${cents(o.price)} <span class="${slip > 0.05 ? "down" : slip < -0.05 ? "up" : "muted"}">${slip == null ? "" : signed(slip, (v) => v.toFixed(1) + "¢")}</span>`
-        + ` · ${sh(o.shares)} sh · ${filled.length}/${xs.length} filled<br>${bookLine(firstMine.copy.book, "BUY", firstMine.copy.limit)}`,
-    };
+    slip = o.price != null && matched.price != null ? (o.price - matched.price) * 100 : null;
+    const pending = xs.some((x) => x.copy.status === "pending");
+    const full = filled.length === xs.length && !xs.some((x) => x.copy.status === "partial");
+    tag = pending ? "pending" : !filled.length ? "failed" : full ? "filled" : "partial";
+    note = xs.length > 1 ? ` <span class="muted">${filled.length}/${xs.length} buys</span>` : "";
+  } else {
+    // Older copies without execution records: legs only.
+    t = avgPx(buys.filter((l) => l.target).map((l) => [l.target.size, l.target.usd]));
+    o = avgPx(buys.map((l) => [l.shares, l.usd]));
+    slip = o.price != null && t.price != null ? (o.price - t.price) * 100 : null;
+    tag = buys.some((l) => l.partial) ? "partial" : "filled";
+    note = buys.length > 1 ? ` <span class="muted">${buys.length} buys</span>` : "";
   }
-  // Older copies without execution records: legs only (no book snapshots).
-  const t = avgPx(buys.filter((l) => l.target).map((l) => [l.target.size, l.target.usd]));
-  const o = avgPx(buys.map((l) => [l.shares, l.usd]));
-  const slip = o.price != null && t.price != null ? (o.price - t.price) * 100 : null;
   return {
-    target: `${cents(t.price)} · ${sh(t.shares)} sh · ${buys.length} buy${buys.length > 1 ? "s" : ""}<br>${bookLine(null)}`,
-    ours: `${cents(o.price)} <span class="${slip > 0.05 ? "down" : "muted"}">${slip == null ? "" : signed(slip, (v) => v.toFixed(1) + "¢")}</span> · ${sh(o.shares)} sh<br>${bookLine(null)}`,
+    price: pair(cents(t.price), cents(o.price)) + slipSpan(slip),
+    shares: pair(sh(t.shares), sh(o.shares)),
+    filled: stTag(tag) + note,
   };
 }
 
@@ -585,7 +648,7 @@ function legsRow(c, xs) {
   </tr>`).join("");
   const legsTable = legs.length ? `<table><thead><tr><th>Leg</th><th>Target time</th><th class="r">Target fill</th><th>Our time</th>
     <th class="r">Our fill</th><th class="r">Limit</th><th class="r">Lag</th><th class="r">Levels</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : "";
-  return `<tr class="legs"><td colspan="11">${xs?.length ? buyOrdersTable(xs) : ""}${legsTable}
+  return `<tr class="legs"><td colspan="12">${xs?.length ? buyOrdersTable(xs) : ""}${legsTable}
     <div class="muted" style="font-size:12px;padding:4px 10px">${c.closeReason ? "Closed: " + esc(c.closeReason) + " · " : ""}realized ${pnl(c.realizedPnl)} · bought ${sh(c.boughtShares)} sh / ${usd(c.boughtUsd)} · sold ${sh(c.soldShares)} sh / ${usd(c.soldUsd)}</div></td></tr>`;
 }
 
@@ -606,24 +669,83 @@ function eventsList(d) {
     <span class="k k-${e.kind}">${e.kind.toUpperCase()}</span><span>${esc(e.msg)}</span></li>`).join("")}</ul>`;
 }
 
-function formFields(s) {
-  return FIELDS.map(([k, label, type, hint, step, opts]) => {
-    const v = s[k] ?? "";
-    const input = type === "select"
-      ? `<select name="${k}">${opts.map(([val, txt]) => `<option value="${val}" ${val === v ? "selected" : ""}>${txt}</option>`).join("")}</select>`
-      : `<input name="${k}" type="${type}" value="${esc(v)}" ${step ? `step="${step}"` : ""} ${k === "address" ? 'spellcheck="false" autocomplete="off" class="mono"' : ""}>`;
-    return `<label class="f">${label}${input}${hint ? `<em>${hint}</em>` : ""}</label>`;
-  }).join("");
+function fieldHtml(k, s) {
+  const f = F[k], v = s[k] ?? "";
+  let input;
+  if (f.opts) {
+    input = `<select name="${k}">${f.opts.map(([val, txt]) => `<option value="${val}" ${val === v ? "selected" : ""}>${txt}</option>`).join("")}</select>`;
+  } else {
+    const num = k !== "name" && k !== "address";
+    const shown = num && f.scale && v !== "" ? +(v * f.scale).toFixed(4) : v;
+    const attrs = `name="${k}" type="${num ? "number" : "text"}" value="${esc(shown)}" ${f.step ? `step="${f.step}"` : ""}`
+      + ` ${sizeLocked(k, s.sizeMode) ? "disabled" : ""} ${f.mono ? 'spellcheck="false" autocomplete="off" class="mono"' : ""}`;
+    input = f.unit ? `<span class="inp"><input ${attrs}><span class="u">${f.unit}</span></span>` : `<input ${attrs}>`;
+  }
+  return `<label class="f${f.wide ? " wide" : ""}">${f.label}${input}${f.hint ? `<em>${f.hint}</em>` : ""}</label>`;
 }
 
+function methodsHtml(s) {
+  const cards = METHODS.map((m) => `<div class="method${m.mode === s.sizeMode ? " on" : ""}" data-mode="${m.mode}">
+      <label class="mh"><input type="radio" name="sizeMode" value="${m.mode}" ${m.mode === s.sizeMode ? "checked" : ""}>
+        <span><b>${m.title}</b><small>${m.desc}</small></span></label>
+      <div class="mf">${m.fields.map((k) => fieldHtml(k, s)).join("")}</div>
+    </div>`).join("");
+  return `<div class="methods">${cards}</div><p class="example" data-example></p>`;
+}
+
+function formFields(s) {
+  return SECTIONS.map(([title, keys]) => `<section class="sec"><h4>${title}</h4>
+    ${keys ? `<div class="row">${keys.map((k) => fieldHtml(k, s)).join("")}</div>` : methodsHtml(s)}</section>`).join("");
+}
+
+/** Editable fields only: locked sizing fields and empty boxes keep their saved value. */
 function readForm(form) {
-  const out = {};
-  for (const [k, , type] of FIELDS) {
+  const out = { sizeMode: form.elements.sizeMode?.value };
+  for (const [k, f] of Object.entries(F)) {
     const el = form.elements[k];
-    if (!el) continue;
-    out[k] = type === "number" ? Number(el.value) : el.value;
+    if (!el || el.disabled) continue;
+    if (f.opts || k === "name" || k === "address") { out[k] = el.value; continue; }
+    if (el.value === "") continue;
+    out[k] = Number(el.value) / (f.scale || 1);
   }
   return out;
+}
+
+/** Worked example for the chosen method, so the units are unambiguous. */
+function updateExample(form) {
+  const el = form.querySelector("[data-example]");
+  if (!el) return;
+  const n = (k) => Number(form.elements[k]?.value) || 0;
+  const mode = form.elements.sizeMode?.value;
+  const T_SH = 200, T_PX = 0.5, T_USD = T_SH * T_PX;
+  let ours;
+  if (mode === "shares") {
+    const want = Math.max(n("minTradeShares"), T_SH * n("sharePercent") / 100);
+    ours = `you buy <b>${sh(want)} sh</b> (up to ${usd(want * (T_PX + n("maxSlippageCents") / 100))} at the slippage limit; a thin book fills what it has)`;
+  } else {
+    const want = mode === "fixed" ? n("fixedUsd") : Math.max(n("minTradeUsd"), T_USD * n("copyPercent") / 100);
+    ours = `you spend <b>${usd(want)}</b> ≈ ${sh(want / T_PX)} sh`;
+  }
+  el.innerHTML = `Example: target buys ${T_SH} sh at ${cents(T_PX)} (${usd(T_USD)}) → ${ours}, before the limits below.`;
+}
+
+function applyMode(form) {
+  const mode = form.elements.sizeMode?.value;
+  for (const card of form.querySelectorAll(".method")) {
+    const on = card.dataset.mode === mode;
+    card.classList.toggle("on", on);
+    for (const el of card.querySelectorAll(".mf input")) el.disabled = !on;
+  }
+  updateExample(form);
+}
+
+async function copyText(text) {
+  // navigator.clipboard needs a secure context (https or localhost); fall back otherwise.
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try { if (!document.execCommand("copy")) throw new Error("Copy failed"); } finally { ta.remove(); }
 }
 
 // ---------- events ----------
@@ -634,6 +756,12 @@ document.addEventListener("click", async (e) => {
     const { act, id } = actEl.dataset;
     try {
       if (act === "close") return select(null);
+      if (act === "copy") {
+        await copyText(actEl.dataset.addr);
+        actEl.classList.add("done");
+        setTimeout(() => actEl.classList.remove("done"), 1200);
+        return toast("Address copied");
+      }
       if (act === "start" || act === "pause") await api("POST", `/api/wallets/${id}/${act}`);
       if (act === "reset") {
         if (!confirm("Reset this wallet? Cash goes back to the deposit and all copy history is cleared.")) return;
@@ -664,6 +792,20 @@ document.addEventListener("click", async (e) => {
   }
 });
 
+// Switching the sizing method locks the other methods' fields.
+document.addEventListener("change", (e) => {
+  if (e.target.name === "sizeMode" && e.target.form) applyMode(e.target.form);
+});
+document.addEventListener("input", (e) => { if (e.target.form) updateExample(e.target.form); });
+// A click anywhere on a locked method card selects it.
+document.addEventListener("click", (e) => {
+  const card = e.target.closest(".method");
+  if (!card || card.classList.contains("on")) return;
+  card.querySelector('input[type="radio"]').checked = true;
+  applyMode(card.closest("form"));
+  card.querySelector(".mf input")?.focus();
+});
+
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const form = e.target;
@@ -692,6 +834,7 @@ $("#addBtn").addEventListener("click", () => {
       <button class="btn" type="button" onclick="this.closest('dialog').close()">Cancel</button>
       <button class="btn primary" type="submit">Create</button>
     </div>`;
+  applyMode(f);
   $("#addDlg").showModal();
   f.elements.address.focus();
 });

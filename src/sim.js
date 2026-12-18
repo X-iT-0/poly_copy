@@ -2,7 +2,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fmt } from "./logger.js";
 import { DebouncedJsonStore } from "./persist.js";
-import { fetchBook, walkBuy, walkSell } from "./orderbook.js";
+import { fetchBook, walkBuy, walkBuyShares, walkSell } from "./orderbook.js";
 import { fetchPositions } from "./dataapi.js";
 import { takerFee } from "./fees.js";
 import { MAX_EXECS, newExec, attachTargetBook, orderExec, settleExec, skipExec, execStats } from "./execlog.js";
@@ -17,10 +17,12 @@ export const DEFAULT_SETTINGS = {
     address: "",
     capital: 20000,         // USD deposited into this copy wallet
     delayMs: 0,             // wait after the target fill is detected before copying
-    sizeMode: "percent",    // percent | fixed
-    copyPercent: 100,       // % of the target's USD size (100 = 1:1)
+    sizeMode: "percent",    // percent (fixed price ratio) | shares (fixed share ratio) | fixed
+    copyPercent: 100,       // % of the target's USD size (100 = 1:1), sizeMode = percent
+    sharePercent: 100,      // % of the target's share count (50 = 1:2), sizeMode = shares
     fixedUsd: 10,           // USD per copy when sizeMode = fixed
-    minTradeUsd: 1,         // CLOB minimum market order is $1
+    minTradeUsd: 1,         // USD modes: smaller copies are bumped up; CLOB minimum market order is $1
+    minTradeShares: 5,      // share mode: smaller copies are bumped up to this many shares
     maxTradeUsd: 0,         // 0 = no cap
     maxPositionUsd: 0,      // per token, 0 = no cap
     maxSlippageCents: 2,
@@ -43,7 +45,7 @@ export function normalizeSettings(input, prev = DEFAULT_SETTINGS) {
     const i = input || {};
     if (i.name !== undefined) s.name = String(i.name).trim().slice(0, 60);
     if (i.address !== undefined) s.address = String(i.address).trim().toLowerCase();
-    for (const k of ["capital", "delayMs", "copyPercent", "fixedUsd", "minTradeUsd", "maxTradeUsd",
+    for (const k of ["capital", "delayMs", "copyPercent", "sharePercent", "fixedUsd", "minTradeUsd", "minTradeShares", "maxTradeUsd",
         "maxPositionUsd", "maxSlippageCents", "priceMin", "priceMax"]) {
         if (i[k] !== undefined) s[k] = num(i[k], prev[k]);
     }
@@ -55,9 +57,11 @@ export function normalizeSettings(input, prev = DEFAULT_SETTINGS) {
     if (!ADDRESS_RE.test(s.address)) throw new Error("address must be a 0x wallet address");
     if (!(s.capital >= 0)) throw new Error("capital must be >= 0");
     if (!(s.delayMs >= 0 && s.delayMs <= 600_000)) throw new Error("delay must be 0-600000 ms");
-    if (!["percent", "fixed"].includes(s.sizeMode)) throw new Error("size mode must be percent or fixed");
+    if (!["percent", "shares", "fixed"].includes(s.sizeMode)) throw new Error("size mode must be percent, shares or fixed");
     if (!["proportional", "full"].includes(s.sellMode)) throw new Error("sell mode must be proportional or full");
     if (!(s.copyPercent > 0)) throw new Error("copy percent must be > 0");
+    if (!(s.sharePercent > 0)) throw new Error("share ratio percent must be > 0");
+    if (!(s.minTradeShares > 0)) throw new Error("min shares per trade must be > 0");
     if (!(s.fixedUsd >= 1)) throw new Error("fixed amount must be >= $1");
     if (!(s.minTradeUsd >= 1)) throw new Error("min trade must be >= $1 (CLOB minimum)");
     if (!(s.maxTradeUsd === 0 || s.maxTradeUsd >= s.minTradeUsd)) throw new Error("max trade must be 0 (no cap) or >= min trade");
@@ -452,36 +456,47 @@ export class SimEngine {
         if (t.price < s.priceMin || t.price > s.priceMax) {
             return this._skip(w, t, `price ${fmt.cents(t.price)}c outside ${fmt.cents(s.priceMin)}-${fmt.cents(s.priceMax)}c`, null, x);
         }
-        let usd = s.sizeMode === "fixed" ? s.fixedUsd : t.usdSize * (s.copyPercent / 100);
-        usd = Math.max(s.minTradeUsd, usd);
+        // Fixed share ratio: size in shares, with USD only as a spending cap.
+        // Fixed price ratio / fixed USD: size in USD.
+        const byShares = s.sizeMode === "shares";
+        const worst = Math.min(0.999, s.priceMax, t.price + s.maxSlippageCents / 100);
+        const minUsd = byShares ? 1 : s.minTradeUsd; // CLOB minimum market buy is $1
+        let wantShares = 0;
+        let usd;
+        if (byShares) {
+            wantShares = Math.max(s.minTradeShares, (t.size || 0) * (s.sharePercent / 100));
+            usd = wantShares * worst; // the most this many shares can cost inside the limit
+        } else {
+            usd = s.sizeMode === "fixed" ? s.fixedUsd : t.usdSize * (s.copyPercent / 100);
+            usd = Math.max(s.minTradeUsd, usd);
+        }
         if (s.maxTradeUsd > 0) usd = Math.min(s.maxTradeUsd, usd);
 
         const openCopy = w.open[t.asset] ? this._copyById(w, w.open[t.asset]) : null;
         if (s.maxPositionUsd > 0) {
             const room = s.maxPositionUsd - (openCopy?.costUsd || 0);
-            if (room < s.minTradeUsd - EPS) {
+            if (room < minUsd - EPS) {
                 return this._skip(w, t, `position $${fmt.usd(openCopy?.costUsd || 0)} at max $${fmt.usd(s.maxPositionUsd)}`, null, x);
             }
             usd = Math.min(usd, room);
         }
-        // A buy's fee is paid in shares, so the USDC spent is exactly `usd`.
+        // A buy's fee is paid in shares, so the USDC spent is at most `usd`.
         const free = w.cash - (this._reservedCash.get(w.id) || 0);
         if (usd > free + EPS) {
-            if (free < s.minTradeUsd - EPS) {
+            if (free < minUsd - EPS) {
                 return this._skip(w, t, `not enough cash ($${fmt.usd(Math.max(0, free))} free)`, null, x);
             }
             usd = free;
         }
 
-        const worst = Math.min(0.999, s.priceMax, t.price + s.maxSlippageCents / 100);
         this._reservedCash.set(w.id, (this._reservedCash.get(w.id) || 0) + usd);
-        orderExec(x, { limit: worst, wantUsd: usd });
+        orderExec(x, byShares ? { limit: worst, wantShares } : { limit: worst, wantUsd: usd });
         let book;
         let fill;
         let sched;
         try {
             [book, sched] = await Promise.all([this._book(t.asset, x.copy.dueAt), this._feeSchedule(w, t.asset)]);
-            fill = walkBuy(book, usd, worst);
+            fill = byShares ? walkBuyShares(book, wantShares, worst, usd) : walkBuy(book, usd, worst);
         } finally {
             this._reservedCash.set(w.id, Math.max(0, (this._reservedCash.get(w.id) || 0) - usd));
         }
@@ -531,13 +546,15 @@ export class SimEngine {
         c.boughtShares += netShares;
         c.boughtUsd += fill.usd;
         c.fees += feeUsd;
-        const leg = this._leg("BUY", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, usd);
+        const leg = this._leg("BUY", t, fill, feeUsd, detectedAt, book.fetchedAt, worst, byShares ? wantShares : usd);
+        if (byShares) leg.wantedUnit = "shares";
         leg.feeShares = fee.shares;
         leg.netShares = netShares;
         c.legs.push(leg);
         x.copyId = c.id;
 
-        const partial = fill.partial ? ` (partial, wanted $${fmt.usd(usd)})` : "";
+        const partial = !fill.partial ? ""
+            : byShares ? ` (partial, wanted ${fmt.shares(wantShares)} sh)` : ` (partial, wanted $${fmt.usd(usd)})`;
         this._event(w, "buy",
             `BUY ${fmt.shares(netShares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial}` +
             `${this._feeNote(fee, sched, "BUY")} | target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${c.slug}`, c.id);
