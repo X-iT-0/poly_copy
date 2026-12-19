@@ -13,6 +13,8 @@ import { BookTap } from "./orderbook.js";
 import { ExecLog } from "./execlog.js";
 import { FeeSchedules } from "./fees.js";
 import { fetchPositions } from "./dataapi.js";
+import { PolyEdgeFeed } from "./polyedge.js";
+import { FeedRace } from "./feedrace.js";
 
 const cfg = loadConfig();
 const log = new Logger("logs");
@@ -26,18 +28,54 @@ const execLog = new ExecLog("logs", log);
 sim.setBookTap(bookTap);
 const feeSchedules = new FeeSchedules(cfg.gammaHost, log);
 sim.setFeeSchedules(feeSchedules);
+sim.setNotifier((n) => telegram.simFill(n));
 if (cfg.dryRun) executor.setFeeSchedules(feeSchedules);
 let watcher = null;
+let polyedge = null;
+/**
+ * Wallets for the PolyEdge stream, best first (the plan caps how many):
+ * POLYEDGE_WALLETS when set, else live targets, then running dashboard
+ * wallets, then paused ones.
+ */
+const polyedgeWallets = () => (cfg.polyedgeWallets.length
+    ? cfg.polyedgeWallets
+    : [...cfg.targetSet, ...sim.runningAddresses(), ...cfg.watchSet]);
+let race = null;
+let lastCoverage = "";
+
+/** Say which watched wallets PolyEdge does not cover: those may be copied late or missed. */
+function reportCoverage() {
+    if (!polyedge) return;
+    const covered = new Set(polyedge.addresses);
+    const names = sim.namesByAddress();
+    const label = (a) => `${(names.get(a) || [cfg.targetSet.has(a) ? "live target" : "watched"]).join(" / ")} (${a.slice(0, 6)}…${a.slice(-4)})`;
+    const out = [...cfg.watchSet].filter((a) => !covered.has(a));
+    const line = out.map(label).join(", ");
+    if (line === lastCoverage) return;
+    lastCoverage = line;
+    if (out.length) {
+        log.warn(
+            `PolyEdge covers ${covered.size} of ${cfg.watchSet.size} wallet(s) (plan limit ${cfg.polyedgeMaxAddresses}). ` +
+            `RTDS only, trades may be missed: ${line}`
+        );
+    } else {
+        log.info(`PolyEdge covers all ${covered.size} watched wallet(s)`);
+    }
+}
 
 /** Feeds listen to the live targets plus every dashboard copy wallet's target. */
 function syncWatchSet() {
-    const next = new Set([...cfg.targetSet, ...sim.addresses()]);
+    // POLYEDGE_WALLETS are watched too, so both feeds race on the same wallets.
+    const next = new Set([...cfg.targetSet, ...sim.addresses(), ...cfg.polyedgeWallets]);
     const same = next.size === cfg.watchSet.size && [...next].every((a) => cfg.watchSet.has(a));
-    if (same) return;
-    cfg.watchSet.clear();
-    for (const a of next) cfg.watchSet.add(a);
-    log.info(`Watching ${cfg.watchSet.size} wallet(s) (${cfg.targetSet.size} live, rest simulated)`);
-    watcher?.refreshWallets();
+    if (!same) {
+        cfg.watchSet.clear();
+        for (const a of next) cfg.watchSet.add(a);
+        log.info(`Watching ${cfg.watchSet.size} wallet(s) (${cfg.targetSet.size} live, rest simulated)`);
+        watcher?.refreshWallets();
+    }
+    // Re-rank even when the set is unchanged: pausing a wallet frees its slot.
+    polyedge?.setAddresses(polyedgeWallets()); // reportCoverage() runs once the stream is updated
 }
 telegram.setBalanceSource(async () => {
     const cash = await executor.cashUsd({ refresh: true });
@@ -154,22 +192,6 @@ function onTargetTrade(t) {
     }
 }
 
-async function isMarketTradeable(t) {
-    if (!t.conditionId || !executor.client) return true;
-    try {
-        const m = await executor.client.getMarket(t.conditionId);
-        if (m?.closed || m?.archived) {
-            skipCopy(t, "market already closed");
-            return false;
-        }
-        if (Array.isArray(m?.tokens) && m.tokens.some((tk) => tk.winner)) {
-            skipCopy(t, "market already resolved");
-            return false;
-        }
-    } catch { /* if lookup fails, let the order attempt proceed */ }
-    return true;
-}
-
 async function copyBuy(t) {
     const isSmall = t.usdSize < cfg.minTargetBuyUsd;
     if (isSmall && !cfg.copySmallBuys) {
@@ -191,8 +213,6 @@ async function copyBuy(t) {
     //         return;
     //     }
     // }
-
-    if (t.source === "poll" && !(await isMarketTradeable(t))) return;
 
     lastBuyAt.set(t.asset, Date.now());
 
@@ -645,8 +665,35 @@ async function main() {
     sim.onAddressesChanged(syncWatchSet);
 
     watcher = new TargetWatcher(cfg, log, onTargetTrade, fillSeen);
+    if (cfg.polyedgeKey) {
+        race = new FeedRace("logs", log, ["ws", "polyedge"]);
+        watcher.setRace(race);
+        polyedge = new PolyEdgeFeed(cfg, log, (p, source) => watcher.ingest(p, source));
+        polyedge.onSynced = reportCoverage;
+        polyedge.setAddresses(polyedgeWallets());
+        polyedge.start();
+        setInterval(() => {
+            const s = race.summary();
+            if (s.fills) {
+                log.info(
+                    `Feed race so far: ${s.both} fill(s) seen by both, PolyEdge first on ${s.polyedgeFirst}, ` +
+                    `median lead ${s.medianLeadMs}ms (p10 ${s.p10LeadMs} / p90 ${s.p90LeadMs}) | ` +
+                    `only RTDS ${s.only.ws}, only PolyEdge ${s.only.polyedge}`
+                );
+            }
+        }, 15 * 60_000).unref();
+    }
     watcher.start();
-    log.info("Target feed: Polymarket RTDS activity socket (REST poll backstop)");
+    if (!polyedge) {
+        log.warn(
+            "Target feed: Polymarket RTDS only. RTDS carries only part of Polymarket's trades, so many " +
+            "wallets' trades never arrive. Set POLYEDGE_KEY in .env."
+        );
+    } else if (cfg.polyedgeTrade) {
+        log.info("Target feed: PolyEdge mempool stream (copies trigger on pending trades) + Polymarket RTDS, first feed wins");
+    } else {
+        log.warn("Target feed: Polymarket RTDS triggers copies; PolyEdge is timed only (POLYEDGE_TRADE=false)");
+    }
     setInterval(() => {
         checkResolutions().catch(() => {});
         sim.checkResolutions().catch(() => {});
@@ -658,7 +705,15 @@ async function main() {
             dryRun: cfg.dryRun,
             liveTargets: cfg.targetAddresses,
             watching: cfg.watchSet.size,
-            feed: { name: "Polymarket RTDS", healthy: !!watcher?.wsHealthy },
+            feed: {
+                name: !polyedge ? "Polymarket RTDS only"
+                    : cfg.polyedgeTrade ? `PolyEdge ${polyedge.wanted.length}/${cfg.watchSet.size} + RTDS`
+                        : "RTDS (PolyEdge compare)",
+                // PolyEdge is the feed copies depend on, when it trades.
+                healthy: polyedge && cfg.polyedgeTrade ? polyedge.healthy : !!watcher?.wsHealthy,
+                // Covered = what the stream really filters, once it has connected.
+                polyedge: polyedge ? { healthy: polyedge.healthy, covered: polyedge.stats.connects ? polyedge.addresses : [], race: race?.summary() } : null,
+            },
             startedAt,
         }));
         ui.start();
@@ -669,6 +724,8 @@ async function main() {
         log.info("Shutting down");
         ui?.stop();
         watcher?.stop();
+        polyedge?.stop();
+        race?.stop();
         executor.stop();
         // Never leave a passive order resting in the book after we exit.
         executor.cancelOpen()

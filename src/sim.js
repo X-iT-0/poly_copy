@@ -106,6 +106,7 @@ export class SimEngine {
         this._reservedCash = new Map(); // walletId -> USD held for in-flight buys
         this._listeners = new Set();
         this._onAddressesChanged = null;
+        this._notify = null; // (event) => void, e.g. Telegram; never awaited
         this.seededTargets = new Set(); // .env targets that already got a wallet once
         this._load();
     }
@@ -160,6 +161,21 @@ export class SimEngine {
 
     addresses() {
         return new Set([...this.wallets.values()].map((w) => w.settings.address));
+    }
+
+    /** Targets of wallets that are copying right now (not paused). */
+    runningAddresses() {
+        return new Set([...this.wallets.values()].filter((w) => w.running).map((w) => w.settings.address));
+    }
+
+    /** address -> wallet names, for logs. */
+    namesByAddress() {
+        const m = new Map();
+        for (const w of this.wallets.values()) {
+            const a = w.settings.address;
+            m.set(a, [...(m.get(a) || []), w.settings.name]);
+        }
+        return m;
     }
 
     _changed(walletId = null) {
@@ -300,6 +316,8 @@ export class SimEngine {
         w.running = running;
         this._event(w, "info", running ? "Copying started" : "Copying paused");
         if (running) this.seedTarget(w.settings.address).catch(() => {});
+        // Running wallets get the limited PolyEdge slots first.
+        this._addressesMaybeChanged();
         this._changed(w.id);
         return w;
     }
@@ -448,6 +466,21 @@ export class SimEngine {
         };
     }
 
+    /** Called for every simulated fill (buy, sell, resolution). */
+    setNotifier(fn) { this._notify = fn; }
+
+    _emitFill(kind, w, c, data) {
+        if (!this._notify) return;
+        try {
+            this._notify({
+                kind, wallet: { id: w.id, name: w.settings.name, address: w.settings.address, cash: w.cash, realizedPnl: w.realizedPnl },
+                market: { slug: c.slug, eventSlug: c.eventSlug || "", outcome: c.outcome, title: c.title || "" },
+                position: { shares: c.shares, costUsd: c.costUsd, closed: c.status === "closed" },
+                ...data,
+            });
+        } catch (e) { this.log.warn(`sim notifier: ${e.message}`); }
+    }
+
     async _buy(w, t, detectedAt, x) {
         const s = w.settings;
         // Link even a skipped or failed add-on buy to the open copy, so the
@@ -558,6 +591,10 @@ export class SimEngine {
         this._event(w, "buy",
             `BUY ${fmt.shares(netShares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial}` +
             `${this._feeNote(fee, sched, "BUY")} | target ${fmt.cents(t.price)}c $${fmt.usd(t.usdSize)} | ${c.slug}`, c.id);
+        this._emitFill("buy", w, c, {
+            t, shares: netShares, usd: fill.usd, price: fill.priceAvg, fee: feeUsd, partial: !!fill.partial,
+            wanted: byShares ? `${fmt.shares(wantShares)} sh` : `$${fmt.usd(usd)}`, lagMs: leg.lagMs,
+        });
     }
 
     _feeView(fee, sched) {
@@ -602,6 +639,10 @@ export class SimEngine {
         this._event(w, "sell",
             `SELL ${fmt.shares(fill.shares)} ${c.outcome} @ ${fmt.cents(fill.priceAvg)}c $${fmt.usd(fill.usd)}${partial}` +
             `${this._feeNote(fee, sched, "SELL")} PnL ${fmt.pnl(pnl)} | target ${fmt.cents(t.price)}c (${(fraction * 100).toFixed(0)}% of its position) | ${c.slug}`, c.id);
+        this._emitFill("sell", w, c, {
+            t, shares: fill.shares, usd: fill.usd, price: fill.priceAvg, fee: feeUsd, partial: !!fill.partial,
+            wanted: `${fmt.shares(want)} sh`, pnl, lagMs: fill.shares > EPS ? book.fetchedAt - (t.rxAt || detectedAt) : null,
+        });
     }
 
     /** Book a reduction of `shares` at net `proceeds`; returns realized PnL. */
@@ -692,6 +733,7 @@ export class SimEngine {
                 this._event(w, "resolve",
                     `RESOLVED ${c.outcome} ${price >= 0.5 ? "WON" : "LOST"} ${fmt.shares(shares)} sh -> $${fmt.usd(shares * price)} ` +
                     `PnL ${fmt.pnl(pnl)} | ${c.slug}`, c.id);
+                this._emitFill("resolve", w, c, { shares, usd: shares * price, price, pnl, won: price >= 0.5 });
                 this._changed(w.id);
             });
         }

@@ -332,6 +332,11 @@ function renderCards() {
     const pend = w.pending.length ? `<span class="pill" title="Copies waiting out the delay">${w.pending.length} waiting</span>` : "";
     const xs = w.execStats;
     const fills = xs && xs.total ? `<span class="pill" title="Copies filled (incl. partial) of target fills seen · size-weighted slippage">${xs.filled + xs.partial}/${xs.total - xs.pending} filled · ${slipTxt(xs.avgSlipCents)}</span>` : "";
+    const pe = state.status?.feed?.polyedge;
+    const feedPill = !pe ? ""
+      : (pe.covered || []).includes(s.address)
+        ? `<span class="pill run" title="Target's trades arrive from the PolyEdge mempool stream, before they land on-chain">⚡ PolyEdge</span>`
+        : `<span class="pill paused" title="Over the PolyEdge plan's wallet limit: only RTDS, which carries part of Polymarket's trades, so this target's trades may be missed. Pause another wallet or raise POLYEDGE_MAX_ADDRESSES.">RTDS only</span>`;
     return `<div class="card ${w.id === selected ? "sel" : ""}" data-id="${w.id}">
       <div class="top">
         <div><h3>${esc(s.name)}</h3><span class="addr mono muted">${short(s.address)}</span></div>
@@ -351,6 +356,7 @@ function renderCards() {
         <button class="btn sm" data-act="${w.running ? "pause" : "start"}" data-id="${w.id}">${w.running ? "Pause" : "Start"}</button>
         <span class="pill">delay ${s.delayMs} ms</span>
         <span class="pill">${s.sizeMode === "fixed" ? usd(s.fixedUsd) : s.sizeMode === "shares" ? s.sharePercent + "% sh" : s.copyPercent + "%"}</span>
+        ${feedPill}
         ${fills}
         ${pend}
       </div>

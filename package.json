@@ -17,7 +17,8 @@
     "start:dist": "node --env-file=.env dist/src/index.js",
     "dry:dist": "node --env-file=.env --env-file=.env.dry dist/src/index.js",
     "listen": "node --env-file=.env tools/listen.js",
-    "diag": "node --env-file=.env tools/diag.js"
+    "diag": "node --env-file=.env tools/diag.js",
+    "feedrace": "node --env-file=.env tools/feedrace.js"
   },
   "dependencies": {
     "@polymarket/clob-client-v2": "^1.3.1",

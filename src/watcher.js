@@ -1,14 +1,15 @@
 import WebSocket from "ws";
 import { getAddress } from "viem";
 import { SeenSet } from "./seen.js";
-import { fetchActivity } from "./dataapi.js";
 
 const PING_INTERVAL_MS = 5_000;
 const STALE_MS = 12_000;
 
 /**
- * Streams the target wallet's fills in real time via RTDS, with a light REST
- * poll as failover. Dedup is in-memory; disk persistence is debounced so the
+ * Target fills from the push feeds: the PolyEdge mempool stream (primary,
+ * via ingest()) and the Polymarket RTDS activity socket. There is no REST
+ * poll: the data API shows a trade several seconds after it lands, which is
+ * too late to copy. Dedup is in-memory; disk persistence is debounced so the
  * hot path never blocks on writeFileSync.
  */
 export class TargetWatcher {
@@ -16,13 +17,11 @@ export class TargetWatcher {
         this.cfg = cfg;
         this.log = logger;
         this.onTrade = onTrade;
-        // Shared dedup set: the socket and the REST poll see the same fills.
+        // Shared dedup set: RTDS and PolyEdge report the same fills.
         this.seen = seen || new SeenSet(dir, logger);
         this.ws = null;
         this.pingTimer = null;
-        this.pollTimer = null;
         this.stopped = false;
-        this.startTimeSec = Math.floor(Date.now() / 1000);
         this._reconnectDelay = 50;
         this.wsHealthy = false;
         // The activity topic is a firehose (~50 msgs/s, ~200 wallets). Addresses
@@ -47,10 +46,6 @@ export class TargetWatcher {
 
     start() {
         this._connect();
-        if (this.cfg.pollIntervalMs > 0) {
-            // Poll slower while WS is healthy; jump back to configured interval if not.
-            this.pollTimer = setInterval(() => this._poll().catch(() => {}), this.cfg.pollIntervalMs);
-        }
         this.gcTimer = setInterval(() => this.seen.gc(), 60_000);
 
         this.lastMsgAt = Date.now();
@@ -68,7 +63,6 @@ export class TargetWatcher {
     stop() {
         this.stopped = true;
         clearInterval(this.pingTimer);
-        clearInterval(this.pollTimer);
         clearInterval(this.gcTimer);
         clearInterval(this.watchdogTimer);
         this.seen.flush();
@@ -148,29 +142,20 @@ export class TargetWatcher {
         });
     }
 
-    async _poll() {
-        // When the socket is healthy the poll is only a safety net — skip most ticks.
-        if (this.wsHealthy && Math.random() > 0.35) return;
-        await Promise.all(this.cfg.watchAddresses.map((addr) => this._pollUser(addr)));
-    }
+    /** Optional latency race recorder (FeedRace); every feed's delivery is timed. */
+    setRace(race) { this.race = race; }
 
-    async _pollUser(addr) {
-        let rows;
-        try {
-            rows = await fetchActivity(this.cfg.dataApiHost, addr, 20);
-        } catch {
-            return; // backstop only — the socket is primary
-        }
-        for (const r of rows) {
-            if ((r.timestamp || 0) < this.startTimeSec) continue;
-            this._handle(r, "poll");
-        }
-    }
+    /** Entry point for extra feeds (PolyEdge) so they share filtering and dedup. */
+    ingest(p, source) { this._handle(p, source); }
 
     _handle(p, source) {
+        const rxAt = p.rxAt || Date.now();
         const wallet = (p.proxyWallet || p.user || "").toLowerCase();
         if (!this.cfg.watchSet.has(wallet)) return;
         if (!p.asset || !p.side || !p.price || !p.size) return;
+        this.race?.record({ ...p, proxyWallet: wallet, rxAt }, source);
+        // POLYEDGE_TRADE=false: PolyEdge is only timed, RTDS alone triggers copies.
+        if (source === "polyedge" && !this.cfg.polyedgeTrade) return;
 
         // Feeds can replay recent fills on reconnect; a stale copy orders into
         // a market that has already moved or ended.
@@ -203,11 +188,14 @@ export class TargetWatcher {
                 ? (Number(p.timestamp) > 1e12 ? Number(p.timestamp) : Number(p.timestamp) * 1000)
                 : undefined,
             txHash: p.transactionHash || p.transaction_hash || "",
-            rxAt: Date.now(),
-            detectedAt: Date.now(),
+            rxAt,
+            detectedAt: rxAt,
             source,
+            pending: !!p.pending,
         };
-        if (!this.seen.claim(trade)) return;
+        // Feeds report the same fill with slightly different prices, so the
+        // first feed to claim a tx/token/side owns it.
+        if (!this.seen.claim(trade, source === "polyedge" ? "polyedge" : "polymarket")) return;
         this.onTrade(trade);
     }
 }

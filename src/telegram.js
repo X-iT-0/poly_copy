@@ -101,6 +101,11 @@ export class Telegram {
         this.closeTitle = cfg.telegramCloseTitle || "Bot closed";
         this.wallet = cfg.address;
         this.enabled = Boolean(this.token && this.chats.length);
+        // Every message says which engine produced it, so a paper fill is
+        // never mistaken for real money.
+        this.liveTag = cfg.dryRun ? "🧪 <b>LIVE BOT · DRY RUN</b> (no real order)" : "💵 <b>LIVE</b> (real order)";
+        this.simEnabled = cfg.telegramSim !== false;
+        this.simKinds = new Set(cfg.telegramSimKinds || ["buy", "sell", "resolve"]);
         this._queue = Promise.resolve();
         this.getBalances = null;
     }
@@ -109,9 +114,50 @@ export class Telegram {
         this.getBalances = fn;
     }
 
-    filled(payload) { this._alert(payload, (p) => this._buyText(p)); }
-    closed(payload) { this._alert(payload, (p) => this._sellText(p, false)); }
-    redeemed(payload) { this._alert(payload, (p) => this._sellText(p, true)); }
+    filled(payload) { this._alert(payload, async (p) => this._tag(await this._buyText(p))); }
+    closed(payload) { this._alert(payload, async (p) => this._tag(await this._sellText(p, false))); }
+    redeemed(payload) { this._alert(payload, async (p) => this._tag(await this._sellText(p, true))); }
+
+    _tag(text) { return text ? `${this.liveTag}\n${text}` : text; }
+
+    /** A dashboard (paper) wallet's fill. Clearly marked SIMULATED. */
+    simFill(n) {
+        if (!this.enabled || !this.simEnabled || !this.simKinds.has(n.kind)) return;
+        this._enqueue(async () => this._simText(n));
+    }
+
+    _simText(n) {
+        const w = n.wallet || {};
+        const m = n.market || {};
+        const verb = n.kind === "buy" ? "BUY" : n.kind === "sell" ? "SELL" : n.won ? "RESOLVED · WON" : "RESOLVED · LOST";
+        const icon = n.kind === "buy" ? "🟦" : n.kind === "sell" ? "🟨" : n.won ? GREEN : RED;
+        const cents = (p) => (p == null ? "?" : `${(Number(p) * 100).toFixed(1)}¢`);
+        const lines = [
+            `🧪 <b>SIMULATED</b> (paper wallet, no real order)`,
+            `${icon} <b>${verb}</b> · ${esc(w.name || "copy wallet")}`,
+            `Target: <code>${esc(w.address || "")}</code>`,
+            "",
+            `<b>${esc(m.slug || "?")}</b>`,
+            `Outcome: ${esc(m.outcome || "?")}`,
+        ];
+        if (n.kind === "resolve") {
+            lines.push(`Paid out ${fmt.shares(n.shares)} sh → $${fmt.usd(n.usd)}`);
+        } else {
+            lines.push(
+                `Filled: ${fmt.shares(n.shares)} sh @ ${cents(n.price)} = $${fmt.usd(n.usd)}` +
+                (n.partial ? ` (partial, wanted ${esc(n.wanted || "?")})` : "")
+            );
+            if (n.t) lines.push(`Target: ${fmt.shares(n.t.size)} sh @ ${cents(n.t.price)} = $${fmt.usd(n.t.usdSize)}`);
+            if (n.fee > 0) lines.push(`Fee: $${Number(n.fee).toFixed(4)}`);
+            if (n.lagMs != null) lines.push(`Copy lag: ${fmtDelay(n.lagMs)}`);
+        }
+        if (n.pnl != null) lines.push(`${pnlIcon(n.pnl)} PnL: ${fmt.pnl(n.pnl)}`.trim());
+        lines.push(
+            n.position?.closed ? "Position: closed" : `Position: ${fmt.shares(n.position?.shares || 0)} sh, cost $${fmt.usd(n.position?.costUsd || 0)}`,
+            `Paper cash: $${fmt.usd(w.cash || 0)} · realized PnL ${fmt.pnl(w.realizedPnl || 0)}`
+        );
+        return lines.join("\n") + links({ slug: m.slug, eventSlug: m.eventSlug });
+    }
 
     /**
      * Confirm + send happen off the order path. `prepare()` starts immediately
@@ -137,7 +183,11 @@ export class Telegram {
         this._queue = this._queue
             .then(async () => {
                 const text = await fn();
-                if (text) await this._post(text);
+                if (!text) return;
+                const wait = (this._lastPostAt || 0) + 1_050 - Date.now();
+                if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+                await this._post(text);
+                this._lastPostAt = Date.now();
             })
             .catch((e) => this.log.warn(`Telegram: ${e.message}`));
     }

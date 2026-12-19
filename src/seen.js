@@ -6,9 +6,9 @@ const SEEN_TTL_MS = 7 * 24 * 60 * 60_000;
 /**
  * Fill-level dedup shared by every feed.
  *
- * The same fill arrives from the Polymarket activity socket and from the REST
- * poll backstop. Whichever gets there first wins; the rest are dropped. Keys
- * are built from the transaction hash so both sources agree on them.
+ * The same fill arrives from the PolyEdge mempool stream and from the
+ * Polymarket activity socket. Whichever gets there first wins; the rest are
+ * dropped. Keys are built from the transaction hash so both sources agree.
  */
 export class SeenSet {
     constructor(dir = "logs", logger = null) {
@@ -82,7 +82,7 @@ export class SeenSet {
      * to report a tx/token/side owns it; once markCopied() ran, nobody copies
      * again.
      */
-    claim(parts) {
+    claim(parts, family = "polymarket") {
         const exp = Date.now() + SEEN_TTL_MS;
         const k = this.key(parts);
         const owner = this._ownerKey(parts);
@@ -90,8 +90,13 @@ export class SeenSet {
         if (this.copied.has(k) || (owner && this.copied.has(owner))) return false;
 
         if (owner) {
-            this.owners.set(owner, "polymarket");
-            this.ownerExp.set(owner, exp);
+            const held = this.owners.get(owner);
+            // Another feed already reported this tx/token/side: it is the same fill.
+            if (held && held !== family) return false;
+            if (!held) {
+                this.owners.set(owner, family);
+                this.ownerExp.set(owner, exp);
+            }
         }
 
         if (this.seen.has(k)) return false;

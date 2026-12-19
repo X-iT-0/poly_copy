@@ -29,3 +29,6 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Stray copy of the env file (holds the private key) - never commit
+/env

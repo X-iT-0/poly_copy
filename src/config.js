@@ -78,8 +78,10 @@ function describeSizing(s) {
 const MAX_TARGETS = 32;
 
 /**
- * Addresses come from TARGET_1 / TARGET_2 / ... and/or a comma-separated
- * POLYMARKET_TARGET_ADDRESS list. Sizing is TARGET_N_COPY_* when set,
+ * Live (real-money) targets: the comma-separated LIVE_TARGETS list (older name
+ * POLYMARKET_TARGET_ADDRESS) and/or TARGET_1 / TARGET_2 / ... slots.
+ * Dashboard copy wallets are separate: they live in logs/sim.json and only
+ * paper-trade. Sizing is TARGET_N_COPY_* when set,
  * otherwise the global COPY_TIERS / COPY_PERCENT / FINAL_PERCENT defaults.
  * Buy price band is TARGET_N_PRICE_MIN / TARGET_N_PRICE_MAX (defaults 0..1).
  */
@@ -91,7 +93,8 @@ function loadTargets(defaultSizing) {
         if (raw) byIndex.set(i, raw.toLowerCase());
     }
 
-    const listRaw = (process.env.POLYMARKET_TARGET_ADDRESS || "").trim();
+    const listRaw = [process.env.LIVE_TARGETS, process.env.POLYMARKET_TARGET_ADDRESS]
+        .map((s) => (s || "").trim()).filter(Boolean).join(",");
     if (listRaw) {
         const parts = listRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
         const already = new Set(byIndex.values());
@@ -122,8 +125,10 @@ function loadTargets(defaultSizing) {
             const sharePercent = envIsSet(`TARGET_${i}_SHARE_PERCENT`)
                 ? num(`TARGET_${i}_SHARE_PERCENT`, defaultSizing.sharePercent)
                 : defaultSizing.sharePercent;
-            const minSharePrice = num(`TARGET_${i}_PRICE_MIN`, 0);
-            const maxSharePrice = num(`TARGET_${i}_PRICE_MAX`, 1);
+            // Buy price band: PRICE_MIN / PRICE_MAX for every live target,
+            // TARGET_N_PRICE_MIN / _MAX to override one.
+            const minSharePrice = num(`TARGET_${i}_PRICE_MIN`, num("PRICE_MIN", 0));
+            const maxSharePrice = num(`TARGET_${i}_PRICE_MAX`, num("PRICE_MAX", 1));
             if (minSharePrice >= maxSharePrice) {
                 throw new Error(`TARGET_${i}_PRICE_MIN must be < TARGET_${i}_PRICE_MAX`);
             }
@@ -255,9 +260,19 @@ export function loadConfig() {
         clobHost: process.env.CLOB_HOST || "https://clob.polymarket.com",
         dataApiHost: process.env.DATA_API_HOST || "https://data-api.polymarket.com",
         gammaHost: process.env.GAMMA_HOST || "https://gamma-api.polymarket.com",
-        // REST fallback poll of the target's activity, in ms. 0 disables it.
-        // Kept light — RTDS is primary; poll only catches socket gaps.
-        pollIntervalMs: num("POLL_INTERVAL_MS", 2000),
+
+        // PolyEdge mempool stream: the primary target feed. Empty key = RTDS only.
+        // POLYEDGE_TRADE=true (default) copies from still-pending transactions;
+        // false only times it against RTDS (logs/feedrace.jsonl).
+        polyedgeKey: (process.env.POLYEDGE_KEY || "").trim(),
+        polyedgeUrl: (process.env.POLYEDGE_STREAM_URL || "https://stream.polyedge.dev").trim(),
+        polyedgeStreamId: (process.env.POLYEDGE_STREAM_ID || "").trim(),
+        polyedgeStreamName: (process.env.POLYEDGE_STREAM_NAME || "poly-copy").trim(),
+        polyedgeMaxAddresses: num("POLYEDGE_MAX_ADDRESSES", 3),
+        polyedgeTrade: bool("POLYEDGE_TRADE", true),
+        // Wallets to stream (comma list). Empty = live targets, then dashboard wallets.
+        polyedgeWallets: String(process.env.POLYEDGE_WALLETS || "")
+            .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
 
         telegramToken: (process.env.TELEGRAM_BOT_TOKEN || "").trim(),
         telegramChatIds: String(process.env.TELEGRAM_CHAT_ID || "")
@@ -266,6 +281,11 @@ export function loadConfig() {
             .filter(Boolean),
         telegramFillTitle: (process.env.TELEGRAM_FILL_TITLE || "Bot filled").trim(),
         telegramCloseTitle: (process.env.TELEGRAM_CLOSE_TITLE || "Bot closed").trim(),
+        // Also send dashboard (paper) wallets' fills, marked SIMULATED.
+        telegramSim: bool("TELEGRAM_SIM", true),
+        // Which paper events to send: buy, sell, resolve (comma list).
+        telegramSimKinds: String(process.env.TELEGRAM_SIM_EVENTS || "buy,sell,resolve")
+            .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
 
         // ---- dashboard ----
         // Local web UI for simulated copy wallets, on 127.0.0.1 only. 0 disables it.
